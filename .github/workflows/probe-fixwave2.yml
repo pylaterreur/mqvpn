@@ -1,0 +1,38 @@
+name: probe-fixwave2
+# Fork-only probe (never proposed upstream): the shell that run steps without
+# a shell of their own get, on runners and in a container, with a job-level
+# default that depends on the matrix.
+on:
+  push:
+    branches: [probe/fixwave-b2]
+permissions:
+  contents: read
+jobs:
+  shell:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: linux, runner: ubuntu-24.04, container: "ubuntu:22.04" }
+          - { os: linux, runner: ubuntu-24.04-arm }
+          - { os: darwin, runner: macos-15 }
+          - { os: windows, runner: windows-2022 }
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    defaults:
+      run:
+        shell: ${{ matrix.os == 'windows' && 'pwsh' || 'bash -e {0}' }}
+    steps:
+      - name: Default shell (POSIX entries)
+        if: matrix.os != 'windows'
+        run: |
+          echo "shell=$0 bash=${BASH_VERSION:-none}"
+          d=$(mktemp -d)
+          mkdir -p "$d"/{bin,lib/mqvpn,systemd}
+          ls "$d"
+          test -d "$d/lib/mqvpn"
+      - name: Default shell (Windows)
+        if: matrix.os == 'windows'
+        run: |
+          "PSVersion=$($PSVersionTable.PSVersion) edition=$($PSVersionTable.PSEdition)"
+          cmake --version | Select-Object -First 1
