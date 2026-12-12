@@ -107,7 +107,10 @@ jobs:
           ANDROID_NDK="$ANDROID_HOME/ndk/${NDK_VERSION}" \
             scripts/build_android.sh --abi arm64-v8a > /dev/null
           cd android
-          ./gradlew --no-daemon -q :app:assembleRelease
+          ./gradlew --no-daemon --info :app:assembleRelease 2>&1 | tee "$RUNNER_TEMP/gradle-a.log" | grep -i -E 'strip|debug symbol|llvm-' || true
+          ls -la "$ANDROID_HOME/ndk/${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin/" | grep -E 'strip|objcopy' || true
+          find app/build/intermediates -name libmqvpn_jni.so -exec ls -la {} \; -exec file {} \;
+          exit 1
 
       - name: Build tree B in a Debian container
         # Debian with Debian's OpenJDK, mirroring where F-Droid rebuilds us.
