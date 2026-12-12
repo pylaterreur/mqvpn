@@ -1,0 +1,54 @@
+name: probe-fixwave
+# Fork-only probe (never proposed upstream): which Visual Studio and CMake
+# generator the Windows images have, and whether a job whose matrix entry
+# has no container runs on the runner itself.
+on:
+  push:
+    branches: [probe/fixwave-b]
+permissions:
+  contents: read
+jobs:
+  vs:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-11-arm, windows-2025, windows-2022]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - shell: pwsh
+        run: |
+          "ImageOS=$env:ImageOS ImageVersion=$env:ImageVersion CMAKE_GENERATOR=$env:CMAKE_GENERATOR"
+          cmake --version
+          & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -all -products * -format text |
+            Select-String -Pattern '^(displayName|installationVersion|catalog_productLineVersion):'
+          New-Item -ItemType Directory p | Out-Null
+          Set-Content p/CMakeLists.txt "cmake_minimum_required(VERSION 3.10)`nproject(p C)`nadd_library(p STATIC p.c)"
+          Set-Content p/p.c "int p(void) { return 0; }"
+          $a = if ("${{ matrix.runner }}" -eq "windows-11-arm") { "ARM64" } else { "x64" }
+          foreach ($g in @("", "Visual Studio 18 2026", "Visual Studio 17 2022")) {
+            $d = "b-" + ($g -replace ' ', '')
+            if ($g -eq "") { cmake -S p -B $d -A $a 2>&1 | Select-String -Pattern 'Building for|Error|CMAKE_GENERATOR|error' }
+            else { cmake -S p -B $d -G $g -A $a 2>&1 | Select-String -Pattern 'Building for|Error|error' }
+            "generator '$g' -A ${a}: configure exit $LASTEXITCODE"
+            if ($LASTEXITCODE -eq 0) { cmake --build $d --config Release 2>&1 | Select-Object -Last 2; "build exit $LASTEXITCODE" }
+          }
+  container:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, container: "ubuntu:22.04" }
+          - { runner: ubuntu-24.04-arm, container: "ubuntu:22.04" }
+          - { runner: ubuntu-24.04 }
+          - { runner: macos-15 }
+          - { runner: windows-2022 }
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    steps:
+      - name: Where am I
+        shell: bash
+        run: |
+          echo "runner=${{ matrix.runner }} container='${{ matrix.container }}'"
+          uname -a
+          if [ -f /etc/os-release ]; then . /etc/os-release; echo "$PRETTY_NAME"; fi
+          id
