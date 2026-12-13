@@ -1,0 +1,46 @@
+name: probe-mirror-full
+# Fork-only probe (never proposed upstream): android-repro's tree A build with
+# the mirror init script, counting the requests that reach each repository.
+on:
+  push:
+    branches: [probe/mirror-full]
+permissions:
+  contents: read
+env:
+  NDK_VERSION: "28.2.13676358"
+jobs:
+  tree-a:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install NDK
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VERSION}" > /dev/null
+      - name: Build tree A, count requests per repository
+        run: |
+          set -euo pipefail
+          pom=org/jetbrains/kotlin/plugin/serialization/org.jetbrains.kotlin.plugin.serialization.gradle.plugin/2.4.21/org.jetbrains.kotlin.plugin.serialization.gradle.plugin-2.4.21.pom
+          curl -sS -o /dev/null --max-time 20 -w "maven central %{http_code}\n" "https://repo.maven.apache.org/maven2/$pom" || true
+          d="$RUNNER_TEMP/repro-a"
+          mkdir -p "$d"
+          tar -C "$GITHUB_WORKSPACE" --exclude=.git --sort=name -cf - . | tar -C "$d" -xmf -
+          cd "$d"
+          export GRADLE_USER_HOME="$RUNNER_TEMP/gradle-home-a"
+          scripts/stage_apk_license_assets.sh
+          ANDROID_NDK="$ANDROID_HOME/ndk/${NDK_VERSION}" scripts/build_android.sh --abi arm64-v8a > /dev/null
+          cd android
+          ./gradlew --no-daemon --debug --init-script ../.github/maven-central-mirror.init.gradle.kts \
+            :app:assembleRelease 2>&1 | grep -a -E "Performing HTTP (GET|HEAD)|status code|BUILD (SUCCESSFUL|FAILED)" > "$RUNNER_TEMP/req.log" || true
+          for h in dl.google.com maven-central.storage-download.googleapis.com repo.maven.apache.org plugins.gradle.org; do
+            echo "$h: $(grep -c "Performing HTTP [A-Z]*: https://$h" "$RUNNER_TEMP/req.log") requests"
+          done
+          echo "error statuses: $(grep -c 'status code' "$RUNNER_TEMP/req.log")"
+          grep "https://repo.maven.apache.org" "$RUNNER_TEMP/req.log" | head -20 || true
+          grep -o -E "BUILD (SUCCESSFUL|FAILED)" "$RUNNER_TEMP/req.log" | tail -1
+          sha256sum app/build/outputs/apk/release/app-release-unsigned.apk
