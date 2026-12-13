@@ -1,0 +1,64 @@
+name: diag-plugin-flake
+# Fork-only diagnostic (never proposed upstream). android-repro's tree A
+# failed twice (2026-12-09, 2026-12-10) with "Plugin [id:
+# 'org.jetbrains.kotlin.plugin.serialization', version: '2.4.21'] was not
+# found" 16 s into a fresh-Gradle-home build. Resolve the same plugins the same
+# way, with Gradle's debug log filtered to the network lines, to see which
+# request fails and how.
+on:
+  push:
+    branches: [diag/android-plugin-flake]
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Resolve with fresh Gradle homes
+        run: |
+          set -u
+          cd android
+          pom=org/jetbrains/kotlin/plugin/serialization/org.jetbrains.kotlin.plugin.serialization.gradle.plugin/2.4.21/org.jetbrains.kotlin.plugin.serialization.gradle.plugin-2.4.21.pom
+          probe() {
+            for u in "https://dl.google.com/dl/android/maven2/$pom" "https://repo.maven.apache.org/maven2/$pom"; do
+              curl -sS -o /dev/null --max-time 20 -w "curl %{http_code} ip=%{remote_ip} t=%{time_total}s $u\n" "$u" || echo "curl failed rc=$? $u"
+            done
+          }
+          getent ahosts repo.maven.apache.org | head -4 || true
+          probe
+          seed="$RUNNER_TEMP/seed"
+          for i in 1 2 3; do
+            h="$RUNNER_TEMP/gh-$i"
+            mkdir -p "$h"
+            if [ -d "$seed/wrapper" ]; then cp -a "$seed/wrapper" "$h/"; fi
+            t0=$(date +%s%N)
+            GRADLE_USER_HOME="$h" ./gradlew --no-daemon --debug --stacktrace -m :app:assembleRelease 2>&1 \
+              | perl -MTime::HiRes=time -ne 'printf "%.3f %s", time, $_' \
+              | grep -a -E "HTTP (GET|HEAD)|Response [0-9]{3}|status code|Error while accessing|isabled|UnknownHost|SSL|Connection reset|timed out|Waiting [0-9]+ms|was not found in any|Could not (GET|HEAD|resolve)|BUILD (FAILED|SUCCESSFUL)|Exception|What went wrong|Searched in" \
+              > "$RUNNER_TEMP/g-$i.log"
+            t1=$(date +%s%N)
+            echo "attempt $i $(( (t1 - t0) / 1000000 )) ms: $(grep -a -o -E 'BUILD (FAILED|SUCCESSFUL)' "$RUNNER_TEMP/g-$i.log" | tail -1)"
+            if grep -a -q "was not found in any" "$RUNNER_TEMP/g-$i.log"; then
+              echo "::warning::plugin resolution failed in attempt $i"
+              grep -a -E "status code|Error while accessing|isabled|UnknownHost|SSL|Connection reset|timed out|Waiting [0-9]+ms|was not found" "$RUNNER_TEMP/g-$i.log" | head -60
+              probe
+            fi
+            if [ ! -d "$seed/wrapper" ]; then mkdir -p "$seed"; cp -a "$h/wrapper" "$seed/"; fi
+            rm -rf "$h"
+          done
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: always()
+        with:
+          name: logs-${{ matrix.shard }}
+          path: ${{ runner.temp }}/g-*.log
+          retention-days: 7
