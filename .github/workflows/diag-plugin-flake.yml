@@ -37,14 +37,17 @@ jobs:
           getent ahosts repo.maven.apache.org | head -4 || true
           probe
           seed="$RUNNER_TEMP/seed"
+          curl -sS -o /dev/null --max-time 20 -w "curl mirror %{http_code} ip=%{remote_ip}\n" "https://maven-central.storage-download.googleapis.com/maven2/$pom" || true
           for i in 1 2 3; do
+            if [ "$i" = 3 ]; then mirror="-I $GITHUB_WORKSPACE/.github/gradle/central-mirror.init.gradle.kts"; else mirror=""; fi
+            echo "attempt $i init=${mirror:-none}"
             h="$RUNNER_TEMP/gh-$i"
             mkdir -p "$h"
             if [ -d "$seed/wrapper" ]; then cp -a "$seed/wrapper" "$h/"; fi
             t0=$(date +%s%N)
-            GRADLE_USER_HOME="$h" ./gradlew --no-daemon --debug --stacktrace -m :app:assembleRelease 2>&1 \
+            GRADLE_USER_HOME="$h" ./gradlew --no-daemon --debug --stacktrace $mirror -m :app:assembleRelease 2>&1 \
               | perl -MTime::HiRes=time -ne 'printf "%.3f %s", time, $_' \
-              | grep -a -E "HTTP (GET|HEAD)|Response [0-9]{3}|status code|Error while accessing|isabled|UnknownHost|SSL|Connection reset|timed out|Waiting [0-9]+ms|was not found in any|Could not (GET|HEAD|resolve)|BUILD (FAILED|SUCCESSFUL)|Exception|What went wrong|Searched in" \
+              | grep -a -E "Performing HTTP GET: https://(repo.maven.apache|maven-central)|Response [0-9]{3}|status code|Error while accessing|isabled|UnknownHost|SSL|Connection reset|timed out|Waiting [0-9]+ms|was not found in any|Could not (GET|HEAD|resolve)|BUILD (FAILED|SUCCESSFUL)|Exception|What went wrong|Searched in" \
               > "$RUNNER_TEMP/g-$i.log"
             t1=$(date +%s%N)
             echo "attempt $i $(( (t1 - t0) / 1000000 )) ms: $(grep -a -o -E 'BUILD (FAILED|SUCCESSFUL)' "$RUNNER_TEMP/g-$i.log" | tail -1)"
