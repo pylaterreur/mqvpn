@@ -49,13 +49,10 @@ jobs:
           # macos-15 (arm64) matches ci.yml's darwin job — the only Darwin
           # config that is continuously tested. Intel (x86_64) is deliberately
           # not built: no CI coverage, and Apple silicon covers current Macs.
-          - { os: darwin,  arch: arm64, runner: macos-15         }
           # amd64 pinned to windows-2022 (VS 2022): windows-latest migrated to
           # VS 2026 in June 2026. windows-11-arm has no VS 2022 label and moved
           # to VS 2026 by October 2026, so arm64 builds with that generator.
           # Revisit amd64 (bump vs) before windows-2022 retires.
-          - { os: windows, arch: amd64, runner: windows-2022,   vs: "Visual Studio 17 2022" }
-          - { os: windows, arch: arm64, runner: windows-11-arm, vs: "Visual Studio 18 2026" }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
@@ -642,6 +639,7 @@ jobs:
             mqvpn_*_${{ matrix.arch }}.tar.gz
 
   build-android:
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     # The upload-key secrets live in the protected `release` environment whose
@@ -1150,3 +1148,28 @@ jobs:
             scripts/install.sh \
             LICENSE \
             NOTICE
+
+  lint-release-debs:
+    needs: build-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: rel
+      - run: find rel -name '*.deb' | sort
+
+      - name: lintian 2.117 details (info and pedantic tags, overrides shown)
+        run: |
+          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt || true
+          sudo apt-get update -qq && sudo apt-get install -y -qq lintian > /dev/null
+          lintian --version
+          lintian -I -E --pedantic --show-overrides --tag-display-limit 0 rel/*/*.deb || true
+          echo "== the CI step"; lintian --fail-on error,warning --tag-display-limit 0 rel/*/*.deb
+
+      - name: lintian of Debian trixie
+        run: |
+          docker run --rm -v "$PWD:/w:ro" -w /w debian:trixie bash -c '
+            apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq lintian > /dev/null
+            useradd -m l && su l -c "cd /w && lintian --version && lintian -I -E --pedantic --show-overrides --tag-display-limit 0 rel/*/*.deb; echo; echo == errors and warnings; lintian --fail-on error,warning --tag-display-limit 0 rel/*/*.deb"'
