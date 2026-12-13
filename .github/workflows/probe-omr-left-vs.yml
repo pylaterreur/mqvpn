@@ -1,0 +1,39 @@
+name: probe-omr-left-vs
+# Fork-only probe (never proposed upstream): which image, Visual Studio and
+# CMake the Windows labels get today (actions/runner-images#15373: "Visual
+# Studio 2027" images under windows-latest, windows-2025, windows-11-arm),
+# and which generator CMake picks when none is named.
+on:
+  push:
+    branches: [probe/omr-left-vs]
+permissions:
+  contents: read
+jobs:
+  vs:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2025, windows-latest, windows-11-arm, windows-2022]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - shell: pwsh
+        run: |
+          "runner=${{ matrix.runner }} ImageOS=$env:ImageOS ImageVersion=$env:ImageVersion CMAKE_GENERATOR=$env:CMAKE_GENERATOR"
+          cmake --version | Select-Object -First 1
+          "-- generators CMake knows:"
+          cmake --help | Select-String -Pattern 'Visual Studio [0-9]+ [0-9]+'
+          "-- vswhere:"
+          & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -all -prerelease -products * -format text |
+            Select-String -Pattern '^(displayName|installationVersion|installationPath|catalog_productLineVersion|catalog_productDisplayVersion|catalog_productSemanticVersion):'
+          New-Item -ItemType Directory p | Out-Null
+          Set-Content p/CMakeLists.txt "cmake_minimum_required(VERSION 3.10)`nproject(p C)`nadd_library(p STATIC p.c)"
+          Set-Content p/p.c "int p(void) { return 0; }"
+          $a = if ("${{ matrix.runner }}" -eq "windows-11-arm") { "ARM64" } else { "x64" }
+          foreach ($g in @("", "Visual Studio 19 2027", "Visual Studio 18 2026", "Visual Studio 17 2022")) {
+            $d = "b-" + ($g -replace ' ', '')
+            if ($g -eq "") { cmake -S p -B $d -A $a 2>&1 | Select-String -Pattern 'Building for|Error|error|The C compiler identification' }
+            else { cmake -S p -B $d -G $g -A $a 2>&1 | Select-String -Pattern 'Building for|Error|error|The C compiler identification' }
+            "generator '$g' -A ${a}: configure exit $LASTEXITCODE"
+            if ($LASTEXITCODE -eq 0) { cmake --build $d --config Release 2>&1 | Select-Object -Last 1; "build exit $LASTEXITCODE" }
+          }
