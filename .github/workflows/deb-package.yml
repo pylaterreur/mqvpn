@@ -1,12 +1,6 @@
 name: Debian Package
 
 on:
-  push:
-    branches: ['**']
-    tags:
-      - 'v*'
-  pull_request:
-    branches: [main]
   workflow_dispatch:
 
 # Every branch push and manual run publishes the built packages as a GitHub
