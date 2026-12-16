@@ -22,7 +22,7 @@ name: Standby Backup Path Tests and Benchmark
 
 on:
   push:
-    branches: [main, 'test/standby-bench']
+    branches: [main, 'test/standby-bench', 'test/standby-role']
   pull_request:
     paths:
       - 'src/mqvpn_client.c'
