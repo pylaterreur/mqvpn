@@ -1,0 +1,29 @@
+# Fork only: Windows AF_UNIX teardown semantics behind T10b
+# (scripts/ci_e2e/run_client_mgmt_ipc_test.sh); see scripts/probe/afunix_probe.c.
+name: probe-afunix
+on:
+  push:
+    branches: [test/afunix-probe]
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Build
+        run: |
+          cmd /c ver
+          cl /nologo /W4 /std:c11 scripts/probe/afunix_probe.c /Fe:afunix_probe.exe ws2_32.lib
+      - name: Run (twice)
+        run: |
+          ./afunix_probe.exe
+          ./afunix_probe.exe
