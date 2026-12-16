@@ -22,15 +22,7 @@ name: Standby Backup Path Tests and Benchmark
 
 on:
   push:
-    branches: [main]
-    paths:
-      - 'src/mqvpn_client.c'
-      - 'include/libmqvpn.h'
-      - 'tests/test_standby_backup.c'
-      - 'scripts/ci_benchmarks/ci_bench_standby_backup.sh'
-      - 'scripts/ci_benchmarks/ci_bench_env.sh'
-      - 'CMakeLists.txt'
-      - '.github/workflows/test-standby-backup.yml'
+    branches: [main, 'test/standby-bench']
   pull_request:
     paths:
       - 'src/mqvpn_client.c'
