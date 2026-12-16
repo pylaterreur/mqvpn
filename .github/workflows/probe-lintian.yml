@@ -1,0 +1,45 @@
+# Fork only: lintian of Ubuntu 24.04 (with the overrides shown) and of Debian
+# trixie on the debs of CI run 49875937058 (fix/deb-lintian 1e5d530c).
+name: probe-lintian
+on:
+  push:
+    branches: [test/lintian-probe]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  lintian:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: debs
+          path: debs
+          run-id: 49875937058
+          github-token: ${{ github.token }}
+      - name: Ubuntu 24.04 lintian
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq lintian >/dev/null
+          ls -l debs
+          lintian --version
+          lintian --fail-on error,warning --tag-display-limit 0 debs/*.deb
+          echo "-- with info tags and overrides:"
+          lintian --display-info --pedantic --show-overrides --tag-display-limit 0 debs/*.deb || true
+      - name: Debian trixie lintian
+        run: |
+          docker run --rm -v "$PWD/debs:/debs:ro" debian:trixie bash -c '
+            apt-get update -qq && apt-get install -y -qq lintian >/dev/null 2>&1
+            lintian --version
+            lintian --fail-on error,warning --tag-display-limit 0 /debs/*.deb
+            echo "rc=$?"
+            echo "-- overrides:"
+            lintian --show-overrides --tag-display-limit 0 /debs/*.deb | grep "^O: " || true'
+      - name: changelog
+        run: |
+          for d in debs/*.deb; do
+            echo "== $d"
+            dpkg-deb --fsys-tarfile "$d" | tar -xOf - --wildcards '*/changelog.gz' | zcat | head -12
+            dpkg-deb --fsys-tarfile "$d" | tar -xOf - --wildcards '*/changelog.gz' | zcat > /tmp/cl
+            dpkg-parsechangelog -l /tmp/cl --all -S Version | tr '\n' ' '; echo
+          done
