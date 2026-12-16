@@ -3093,6 +3093,26 @@ TEST(backup_fec_without_flag_backs_up_on_secondaries)
     mqvpn_client_destroy(c);
 }
 
+/* backup_fec with the flag: the flag decides, so the primary stays AVAILABLE
+ * when its link goes down and up, which gives it an xquic path other than
+ * the bootstrap one, and a primary added later is AVAILABLE too. */
+TEST(backup_fec_backup_flag_decides_standby)
+{
+    mqvpn_client_t *c = make_sched_test_client(MQVPN_SCHED_BACKUP_FEC);
+    mqvpn_path_handle_t h0 = add_flagged_path(c, "eth0", 0);
+    mqvpn_path_handle_t h1 = add_flagged_path(c, "wwan0", MQVPN_PATH_FLAG_BACKUP);
+    mqvpn_path_handle_t h2 = add_flagged_path(c, "eth1", 0);
+    ASSERT_NE(h0, (mqvpn_path_handle_t)-1);
+    ASSERT_NE(h1, (mqvpn_path_handle_t)-1);
+    ASSERT_NE(h2, (mqvpn_path_handle_t)-1);
+
+    ASSERT_EQ(mqvpn_client_test_path_is_backup(c, h0, 1), 0);
+    ASSERT_EQ(mqvpn_client_test_path_is_backup(c, h0, 0), 0);
+    ASSERT_EQ(mqvpn_client_test_path_is_backup(c, h1, 0), 1);
+    ASSERT_EQ(mqvpn_client_test_path_is_backup(c, h2, 0), 0);
+    mqvpn_client_destroy(c);
+}
+
 /* Dev: the flag makes a path STANDBY under every scheduler (upstream: only
  * under failover and backup_fec). */
 TEST(backup_flag_makes_standby_with_wlb)
@@ -6809,6 +6829,7 @@ main(void)
     run_failover_backup_flag_decides_standby();
     run_failover_unflagged_paths_are_primaries();
     run_backup_fec_without_flag_backs_up_on_secondaries();
+    run_backup_fec_backup_flag_decides_standby();
     run_backup_flag_makes_standby_with_wlb();
     run_failover_readded_primary_is_not_backup();
     run_get_send_handle_prefers_rotated_primary_when_active();

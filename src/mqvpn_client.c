@@ -356,6 +356,9 @@ struct mqvpn_client_s {
     /* 1 from a scheduler request until TUNNEL_READY: secondary paths stay PENDING so
      * the server sees only path 0 when it swaps its scheduler. */
     int hold_extra_paths;
+    /* A path was added with MQVPN_PATH_FLAG_BACKUP: from then on only flagged
+     * paths are backups under backup_fec (client_path_is_backup). */
+    int backup_flag_seen;
     /* Path index used for the QUIC handshake. Rotated on each reconnect so a
      * dead first path doesn't trap the client forever. */
     int primary_path_idx;
@@ -3248,15 +3251,18 @@ cb_dgram_mss_updated(xqc_h3_conn_t *h, size_t mss, void *ud)
 /* Whether a path runs STANDBY (xquic signals PATH_STATUS_BACKUP to the
  * peer). Dev rule: a backup path (MQVPN_PATH_FLAG_BACKUP) under every
  * scheduler, since this fork's schedulers send on a standby path only while
- * no available path is usable; and under backup_fec every path but the
- * bootstrap one (xquic path id 0, spec §10.1.1). The flag also covers the
- * bootstrap path: a connection that starts on a backup path marks it
- * STANDBY once established. */
+ * no available path is usable. Under backup_fec, as upstream, the flag
+ * decides once a path was added with it, so a primary whose link goes down
+ * and up comes back AVAILABLE on its new xquic path; until then every path
+ * but the bootstrap one (xquic path id 0, spec §10.1.1) is a backup. The
+ * flag also covers the bootstrap path: a connection that starts on a backup
+ * path marks it STANDBY once established. */
 static int
 client_path_is_backup(const mqvpn_client_t *c, const path_entry_t *p, int bootstrap)
 {
     if (p->flags & MQVPN_PATH_FLAG_BACKUP) return 1;
-    return !bootstrap && c->config.scheduler == MQVPN_SCHED_BACKUP_FEC;
+    if (c->config.scheduler != MQVPN_SCHED_BACKUP_FEC || c->backup_flag_seen) return 0;
+    return !bootstrap;
 }
 
 /* Call xqc_conn_create_path() for p. On OK, *out_path_id receives the new
@@ -4552,6 +4558,7 @@ mqvpn_client_add_path(mqvpn_client_t *c, const mqvpn_path_desc_t *desc,
         }
         if (DESC_HAS(platform_net_id)) p->platform_net_id = desc->platform_net_id;
         if (DESC_HAS(flags)) p->flags = desc->flags;
+        if (p->flags & MQVPN_PATH_FLAG_BACKUP) c->backup_flag_seen = 1;
         if (DESC_HAS(weight)) p->weight = desc->weight;
         if (DESC_HAS(dscp_mask)) p->dscp_mask = desc->dscp_mask;
 #undef DESC_HAS
