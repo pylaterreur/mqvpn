@@ -661,6 +661,12 @@ if(BUILD_TESTING)
     endif()
     target_compile_options(test_mgmt_win_afunix PRIVATE /WX /utf-8)
     add_test(NAME test_mgmt_win_afunix COMMAND test_mgmt_win_afunix)
+    # mqvpnctl's connect wait on real AF_UNIX sockets (the test includes
+    # src/cli/ctl_sock_win.c; own checks, not assert()).
+    add_executable(test_ctl_sock_win tests/test_ctl_sock_win.c)
+    target_include_directories(test_ctl_sock_win PRIVATE ${CMAKE_SOURCE_DIR}/src/cli)
+    target_link_libraries(test_ctl_sock_win ws2_32)
+    add_test(NAME test_ctl_sock_win COMMAND test_ctl_sock_win)
     # Adapter names between the ANSI code page and UTF-8 (own checks, not
     # assert(), so the Release CI build is fine).
     add_executable(test_mgmt_win_charset tests/test_mgmt_win_charset.c
@@ -770,7 +776,7 @@ if(BUILD_TESTING)
     endforeach()
     if(MSVC)
         # same gate as the product build; target-scoped options are not inherited
-        foreach(t test_cert_identity test_cert_verify_win test_bind_winsock test_path_readd test_path_line test_clock_source test_mgmt_win_charset test_mgmt_group test_log_file
+        foreach(t test_cert_identity test_cert_verify_win test_bind_winsock test_path_readd test_path_line test_clock_source test_mgmt_win_charset test_mgmt_group test_log_file test_ctl_sock_win
                   test_cmp_error test_cmp_endpoint test_mgmt_dispatch test_mgmt_session test_mgmt_status test_mgmt_paths test_mgmt_stats test_mgmt_events test_mgmt_obs test_mgmt_provider_common test_mgmt_conn test_session_ctl mgmt_endpoint_host mgmt_raw_client)
             target_compile_options(${t} PRIVATE /WX /utf-8)
             target_compile_definitions(${t} PRIVATE _CRT_SECURE_NO_WARNINGS)
