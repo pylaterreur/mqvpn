@@ -1,0 +1,78 @@
+name: dedup-s4-probe
+
+# Probe (not for merging): scenario 4 of run_redundant_dedup_test.sh as
+# ci.yml's sanitizer-e2e-control job runs it, alternately without (orig, the
+# script and seqgen.py of e7ad228d) and with the warm-up (new), on 4 runners.
+
+on:
+  push:
+    branches: [probe/dedup-s4-warmup]
+
+permissions:
+  contents: read
+
+jobs:
+  s4:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Install dependencies
+        timeout-minutes: 10
+        run: |
+          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
+          sudo apt-get update
+          sudo apt-get install -y cmake libevent-dev iptables conntrack clang iperf3 jq netcat-openbsd iproute2 curl python3 tcpdump nftables ethtool
+
+      - name: BoringSSL and xquic (clang Debug)
+        uses: ./.github/actions/boringssl-xquic-clang-debug
+
+      - name: Build mqvpn (clang + ASan + UBSan)
+        run: |
+          mkdir -p build && cd build
+          CC=clang cmake -DCMAKE_BUILD_TYPE=Debug \
+                -DENABLE_SANITIZERS=ON \
+                -DMQVPN_ENABLE_HYBRID_TCP_LANE=ON \
+                -DXQUIC_BUILD_DIR=../third_party/xquic/build ..
+          make -j$(nproc)
+
+      - name: Scenario 4, 6 times each without and with the warm-up
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          git show e7ad228d:scripts/ci_e2e/run_redundant_dedup_test.sh > scripts/ci_e2e/orig_dedup_test.sh
+          git show e7ad228d:scripts/ci_e2e/seqgen.py > scripts/ci_e2e/orig_seqgen.py
+          sed -i 's|SEQGEN="${SCRIPT_DIR}/seqgen.py"|SEQGEN="${SCRIPT_DIR}/orig_seqgen.py"|' scripts/ci_e2e/orig_dedup_test.sh
+          grep -n 'orig_seqgen' scripts/ci_e2e/orig_dedup_test.sh
+          mkdir -p probe
+          for i in 1 2 3 4 5 6; do
+            for v in orig new; do
+              s=scripts/ci_e2e/run_redundant_dedup_test.sh
+              [ "$v" = orig ] && s=scripts/ci_e2e/orig_dedup_test.sh
+              rc=0
+              sudo -E env MQVPN_E2E_SKIP_PHASES="1 2 3 5" bash "$s" > "probe/$v-$i.txt" 2>&1 || rc=$?
+              echo "RESULT $v $i rc=$rc $(grep -E 'stress (off|on):|FAIL' "probe/$v-$i.txt" | sed 's/^ *//' | tr '\n' ' ')"
+            done
+          done
+
+      - name: Full script with the warm-up (scenarios 1-5)
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: sudo -E scripts/ci_e2e/run_redundant_dedup_test.sh
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: probe-${{ matrix.shard }}
+          path: probe/
+          retention-days: 7
