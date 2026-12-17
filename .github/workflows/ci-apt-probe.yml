@@ -1,0 +1,101 @@
+name: ci-apt-probe
+
+# Probe (not for merging) for scripts/ci_apt.sh: what each apt step of ci.yml
+# fetches on the runner image with main's sequence and with the script, the
+# script run for real, and a third-party source that answers 403.
+
+on:
+  push:
+    branches: [probe/ci-apt]
+
+permissions:
+  contents: read
+
+jobs:
+  steps:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        list:
+          - "satisfy"
+          - "cmake gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf qemu-user qemu-user-binfmt"
+          - "cmake libevent-dev iptables conntrack clang iperf3 jq netcat-openbsd iproute2 curl python3 tcpdump nftables ethtool"
+          - "cmake iptables clang"
+          - "libevent-dev iptables iperf3 netcat-openbsd"
+          - "libevent-dev iptables"
+          - "cmake libevent-dev iptables jq"
+          - "lintian"
+          - "cmake libevent-dev iptables conntrack clang iperf3 jq netcat-openbsd curl python3"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Image and apt sources
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          cat /etc/apt/apt-mirrors.txt
+          ls -la /etc/apt/sources.list.d
+          for f in /etc/apt/sources.list.d/*; do echo "== $f"; cat "$f"; done
+          which -a cmake; cmake --version | head -1
+
+      - name: What main's sequence and the script fetch
+        run: |
+          L="${{ matrix.list }}"
+          sum() { awk "/^'/ {s += \$3; n++} END {printf \"%d files, %.1f MB\\n\", n, s / 1e6}"; }
+          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
+          rc=0; sudo apt-get update > update-main.log 2>&1 || rc=$?
+          echo "main: apt-get update exit $rc"; grep -E '^(E|W):' update-main.log || true
+          if [ "$L" = satisfy ]; then
+            dep="$(sed -n 's/^Build-Depends: *//p' packaging/build-deps.control)"
+            echo "main:   $(sudo apt-get -y --print-uris satisfy "$dep" iptables | sum)"
+          else
+            echo "main:   $(sudo apt-get -y --print-uris install $L | sum)"
+            sudo apt-get -y -s install $L | grep -E '^Inst' | grep '\[' || true
+          fi
+
+      - name: The script, for real
+        run: |
+          L="${{ matrix.list }}"
+          start=$(date +%s)
+          if [ "$L" = satisfy ]; then
+            sudo scripts/ci_apt.sh -y satisfy "$(sed -n 's/^Build-Depends: *//p' packaging/build-deps.control)" iptables
+          else
+            sudo scripts/ci_apt.sh install -y $L
+          fi
+          echo "took $(( $(date +%s) - start )) s"
+          ls -la /etc/apt/sources.list.d
+
+  forbidden-source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: A third-party source that answers 403
+        run: |
+          cat > /tmp/forbidden.py <<'PY'
+          import http.server
+          class H(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  self.send_error(403, "Forbidden")
+              do_HEAD = do_GET
+          http.server.ThreadingHTTPServer(("127.0.0.1", 8403), H).serve_forever()
+          PY
+          nohup python3 /tmp/forbidden.py > /tmp/forbidden.log 2>&1 &
+          sleep 1
+          echo "deb http://127.0.0.1:8403/ubuntu noble main" | sudo tee /etc/apt/sources.list.d/forbidden.list
+
+      - name: main's sequence
+        run: |
+          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
+          rc=0; sudo apt-get update > update.log 2>&1 || rc=$?
+          grep -E '^(E|W|Err):|forbidden|8403' update.log || true
+          echo "main: apt-get update exit $rc"
+          test "$rc" -eq 100
+
+      - name: scripts/ci_apt.sh
+        run: |
+          sudo scripts/ci_apt.sh install -y jq
+          echo "script: exit $?"
+          test ! -e /etc/apt/sources.list.d/forbidden.list
