@@ -2,6 +2,11 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 /// One group of keys in NETunnelProviderProtocol.providerConfiguration. The
 /// container merges every section into one dict, so a new section is one
@@ -24,9 +29,9 @@ enum TransportKind: String, CaseIterable, Codable {
     case wifi, cellular
 }
 
-enum SplitChoice: Equatable { case throughput, lowLatency, redundant }
+enum SplitChoice: Equatable { case throughput, lowLatency, redundant, backup }
 
-/// Traffic-split settings. `scheduler` is minrtt or wlb; nil = key absent
+/// Traffic-split settings. `scheduler` is minrtt, wlb or failover; nil = key absent
 /// (legacy), which reads as throughput and is never written back until the
 /// user taps a choice.
 struct SplitSettings: Equatable, ProviderConfigSection {
@@ -54,7 +59,8 @@ struct SplitSettings: Equatable, ProviderConfigSection {
     init(providerConfiguration dict: [String: Any]?) {
         var sched: Scheduler?
         if let n = dict?[Key.scheduler] as? NSNumber, let v = ReorderSettings.exactInt(n),
-           let s = Int32(exactly: v).flatMap(Scheduler.init(rawValue:)), s == .minrtt || s == .wlb {
+           let s = Int32(exactly: v).flatMap(Scheduler.init(rawValue:)),
+           s == .minrtt || s == .wlb || s == .failover {
             sched = s
         }
         var enabled = false
@@ -74,8 +80,13 @@ struct SplitSettings: Equatable, ProviderConfigSection {
                   redundantPorts: malformed ? [] : ports, redundantPortsMalformed: malformed)
     }
 
+    /// Only the failover scheduler holds a backup path idle: under it alone
+    /// the Paths cards offer Backup and the provider flags the backup paths.
+    var usesBackupPaths: Bool { scheduler == .failover }
+
     var choice: SplitChoice {
         if redundantEnabled { return .redundant }
+        if scheduler == .failover { return .backup }
         return scheduler == .minrtt ? .lowLatency : .throughput
     }
 
@@ -85,6 +96,7 @@ struct SplitSettings: Equatable, ProviderConfigSection {
         case .throughput: s.scheduler = .wlb; s.redundantEnabled = false
         case .lowLatency: s.scheduler = .minrtt; s.redundantEnabled = false
         case .redundant: s.scheduler = .minrtt; s.redundantEnabled = true
+        case .backup: s.scheduler = .failover; s.redundantEnabled = false
         }
         return s
     }
@@ -143,25 +155,104 @@ struct ProtectionSettings: Equatable, ProviderConfigSection {
     }
 }
 
-/// Which transports a session may use. All-off is a configuration error the
+/// How QUIC packets are sized for the network. `pmtud` finds the size each
+/// path carries (the server must enable it too); off = the core's fixed size.
+struct PacketSizeSettings: Equatable, ProviderConfigSection {
+    var pmtud: Bool = false
+
+    private enum Key {
+        static let pmtud = "pmtud"
+    }
+
+    init(pmtud: Bool = false) { self.pmtud = pmtud }
+
+    init(providerConfiguration dict: [String: Any]?) {
+        self.init(pmtud: readBool(dict, Key.pmtud, false))
+    }
+
+    func merged(into dict: inout [String: Any]) {
+        dict[Key.pmtud] = NSNumber(value: pmtud)
+    }
+}
+
+/// The resolvers the tunnel hands to iOS; [] = `defaults`.
+struct TunnelDNSSettings: Equatable, ProviderConfigSection {
+    static let defaults = ["1.1.1.1", "8.8.8.8"]
+    static let maxServers = 4             // MQVPN_CONFIG_MAX_DNS
+
+    var servers: [String] = []
+
+    /// What the tunnel uses.
+    var effective: [String] { servers.isEmpty ? Self.defaults : servers }
+
+    private enum Key {
+        static let servers = "dnsServers"
+    }
+
+    init(servers: [String] = []) { self.servers = servers }
+
+    init(providerConfiguration dict: [String: Any]?) {
+        self.init(servers: dict?[Key.servers] as? [String] ?? [])
+    }
+
+    func merged(into dict: inout [String: Any]) {
+        dict[Key.servers] = servers
+    }
+
+    /// Comma-separated addresses in order, empty items skipped as in the config
+    /// file's `DNS =`; nil when any item is not usable.
+    static func parse(_ text: String) -> [String]? {
+        let items = text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        return items.count <= maxServers && items.allSatisfy(isUsable) ? items : nil
+    }
+
+    /// An IPv4 or IPv6 literal, not a loopback or unspecified one (Android's
+    /// VpnService refuses those too).
+    private static func isUsable(_ s: String) -> Bool {
+        // Darwin's inet_pton takes a zone, and it stops at a NUL.
+        if s.contains("%") || s.utf8.contains(0) { return false }
+        var b = [UInt8](repeating: 0, count: 16)
+        if inet_pton(AF_INET, s, &b) == 1 { return usableV4(b[0..<4]) }
+        guard inet_pton(AF_INET6, s, &b) == 1 else { return false }
+        if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xff && b[11] == 0xff { return usableV4(b[12..<16]) }
+        return !(b[0..<15].allSatisfy { $0 == 0 } && b[15] <= 1)
+    }
+
+    private static func usableV4(_ b: ArraySlice<UInt8>) -> Bool {
+        b.first != 127 && !b.allSatisfy { $0 == 0 }
+    }
+}
+
+/// Which transports a session may use, and which of them are backups
+/// (SplitSettings.usesBackupPaths). All-off is a configuration error the
 /// provider refuses to start with; it is never silently widened. A new
 /// TransportKind adds one stored flag, one key and one subscript case here.
 struct PathPolicy: Equatable, ProviderConfigSection {
+    static let defaultBackup: Set<TransportKind> = [.cellular]
+
     var wifi: Bool = true
     var cellular: Bool = true
+    /// Transports that are backups while the split is Backup; kept under the
+    /// other splits and while the transport is off.
+    var backup: Set<TransportKind> = defaultBackup
 
     private enum Key {
         static let wifi = "pathWifi"
         static let cellular = "pathCellular"
+        static let backup = "pathBackup"
     }
 
-    init(wifi: Bool = true, cellular: Bool = true) {
+    init(wifi: Bool = true, cellular: Bool = true, backup: Set<TransportKind> = defaultBackup) {
         self.wifi = wifi
         self.cellular = cellular
+        self.backup = backup
     }
 
+    /// A stored kind this build does not know is dropped; an empty list is the user's choice.
     init(providerConfiguration dict: [String: Any]?) {
-        self.init(wifi: readBool(dict, Key.wifi, true), cellular: readBool(dict, Key.cellular, true))
+        let backup = (dict?[Key.backup] as? [String]).map { Set($0.compactMap(TransportKind.init(rawValue:))) }
+        self.init(wifi: readBool(dict, Key.wifi, true), cellular: readBool(dict, Key.cellular, true),
+                  backup: backup ?? Self.defaultBackup)
     }
 
     subscript(kind: TransportKind) -> Bool {
@@ -187,6 +278,7 @@ struct PathPolicy: Equatable, ProviderConfigSection {
     func merged(into dict: inout [String: Any]) {
         dict[Key.wifi] = NSNumber(value: wifi)
         dict[Key.cellular] = NSNumber(value: cellular)
+        dict[Key.backup] = backup.map(\.rawValue).sorted()
     }
 }
 

@@ -1,16 +1,14 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 mp0rta and mqvpn contributors
-# run_control_api_test.sh — end-to-end test for the v0.5.0 server control API.
+# run_control_api_test.sh — end-to-end test for the server control API.
 #
-# Verifies all 8 control commands (add_user / remove_user / list_users / get_stats /
-# get_status / get_build_info / get_fec_stats / get_all_fec_stats), the
-# --status CLI, security boundaries (bind addr, malformed input, max-users,
-# max-conns), restart resilience, a scheduler smoke pass across
-# minrtt / wlb / backup_fec, INI-driven config (Phase G), the extended
-# get_stats wire format (dgram_*, uptime_sec), get_fec_stats 3-outcome
-# tolerance, and the new state_label / mp_state_label string fields plus
-# the bulk get_all_fec_stats variant.
+# Phases: A command coverage, B live-session counters, C remove_user kicks
+# the session, D security limits (bind addr, malformed input, max-users,
+# max-conns), E restart drops runtime users, F scheduler smoke (minrtt / wlb /
+# backup_fec), H get_build_info / get_fec_stats / get_all_fec_stats and
+# extended get_stats, I per-user scheduler, J fixed user IP, G INI-driven
+# control config. Also covers the --status CLI.
 #
 # REQUIRES:
 #   - root (TUN + netns)
@@ -18,9 +16,8 @@
 #   - python3
 #   - iperf3 (used by Phase B; preflight requires it unconditionally)
 #   - openssl (used transitively via bench_env_setup.sh for cert generation)
-#   - mqvpn binary built with FEC + XOR enabled (Phase F backup_fec iteration);
-#     when built without FEC the script skips that iteration with a clear
-#     diagnostic (preflight probes for support).
+#   - mqvpn built with FEC for Phase F's backup_fec run; skipped otherwise
+#     (preflight probes for it).
 #
 # Run manually:
 #   sudo bash scripts/ci_e2e/run_control_api_test.sh [path/to/mqvpn]
@@ -78,14 +75,8 @@ fi
 
 bench_check_deps
 
-# Probe whether the mqvpn binary supports the backup_fec scheduler. Two cases
-# get caught:
-#   (1) FEC-disabled current build → main.c emits "requires rebuild ..." at
-#       --scheduler parse (see src/main.c:356-363).
-#   (2) Pre-backup_fec ancient build → --help has only "minrtt|wlb" and the
-#       parser rejects backup_fec with a generic "must be 'minrtt' or 'wlb'".
-# The cleanest discriminator is the --help text: backup_fec is mentioned
-# only when the binary actually supports it.
+# The backup_fec scheduler is missing from --help when the binary cannot run
+# it (FEC-disabled build), so --help is the probe.
 MQVPN_HAS_FEC=1
 if ! "$MQVPN" --help 2>&1 | grep -q 'backup_fec'; then
     MQVPN_HAS_FEC=0
@@ -127,20 +118,11 @@ sys.exit(0 if d.get(sys.argv[2]) == expected else 1)
 PY
 }
 
-# jget <field>: read top-level field from stdin JSON.
-# Booleans → 'true'/'false' (lowercase, NOT Python's 'True'/'False').
-# Numbers and strings → bare value. Missing field → empty string.
-# Field must be a scalar; nested dicts/lists are printed as Python repr,
-# which won't match clean string comparisons — fine for current wire shape
-# where all top-level fields are scalars.
-# The field name is passed via sys.argv (not string-interpolated) to avoid
-# shell injection if a caller ever feeds it a dynamic value.
+# jget <field>: read a top-level scalar field from stdin JSON.
+# Booleans → 'true'/'false', missing → empty string. The field name goes in
+# via sys.argv, not string interpolation.
 jget() {
-    # NOTE: do NOT pass `-- "$1"`. With `python3 -c "code"`, Python sets
-    # `sys.argv = ['-c', '--', "$1"]` — the `--` becomes argv[1], so
-    # `sys.argv[1]` is "--" instead of the field name, and every lookup
-    # silently returns "". Pass the field name as the first positional
-    # arg to make it argv[1].
+    # Do not pass `-- "$1"`: with `python3 -c`, the `--` becomes argv[1].
     python3 -c "
 import sys, json
 v = json.loads(sys.stdin.read()).get(sys.argv[1], '')
@@ -216,19 +198,14 @@ expect_refused() {
 
 # --- Server launcher (kill+restart pattern; takes flags directly) ---
 #
-# Generates cert/key/PSK once via bench_start_vpn_server, then kills its server
-# and re-launches with the supplied extra flags so we can pass --user / --control-port.
-# Caller MUST pass at least: --auth-key "$_BENCH_PSK" --control-port $CTRL_PORT
-# Caller MAY pass: --user NAME:KEY (repeatable), --scheduler X, --control-addr Y
-#
-# After this returns, the server runs as $_BENCH_SERVER_PID, log goes to $1.
+# Seeds cert/key/PSK via bench_start_vpn_server, kills its server, and
+# relaunches with the given flags. Caller MUST pass --auth-key "$_BENCH_PSK"
+# --control-port $CTRL_PORT; may add --user, --scheduler, --control-addr.
+# The server then runs as $_BENCH_SERVER_PID, logging to $1.
 start_server_with_flags() {
     local server_log="$1"
     shift
-    # Run bench_start_vpn_server with output captured to a per-call log so
-    # cert/PSK setup failures (e.g., openssl missing) can be inspected after
-    # the fact. The function's own success/failure is reflected in `_BENCH_PSK`
-    # and the server.crt/.key files; don't `|| true` it without re-checking.
+    # Bringup output goes to its own log so cert/PSK failures can be read.
     if ! bench_start_vpn_server >"${server_log}.bringup" 2>&1; then
         echo "  bench_start_vpn_server failed; tail of bringup log:" >&2
         tail -20 "${server_log}.bringup" >&2
@@ -259,15 +236,9 @@ start_server_with_flags() {
 
 # --- Launch-only server helper ---
 #
-# Kills any existing _BENCH_SERVER_PID and starts a new mqvpn inside $NS_SERVER
-# with the supplied CLI args. Does NOT call bench_start_vpn_server — the caller
-# must already have seeded $_BENCH_WORK_DIR/server.crt|key and $_BENCH_PSK
-# (typically by calling bench_start_vpn_server once at the start of the phase
-# and then killing its server).
-#
-# Used by phase_g (--config-driven server) where calling bench_start_vpn_server
-# inside the helper would re-roll _BENCH_PSK and invalidate any INI that already
-# embedded the prior PSK.
+# Kills $_BENCH_SERVER_PID and starts mqvpn in $NS_SERVER with the given
+# args. Does not reseed: the caller must have run bench_start_vpn_server
+# already, since reseeding changes _BENCH_PSK and breaks an INI that embeds it.
 relaunch_server_in_ns() {
     local server_log="$1"
     shift
@@ -290,11 +261,8 @@ relaunch_server_in_ns() {
 
 # --- Client launcher with a custom auth-key ---
 #
-# bench_start_vpn_client always uses $_BENCH_PSK; we need to authenticate as
-# alice / dave / etc. with their per-user keys. Mirrors the helper at
-# bench_env_setup.sh:162 but takes the auth-key as the first argument.
-#
-# Tracks PID in $_BENCH_CLIENT_PID so bench_cleanup still works.
+# Like bench_start_vpn_client, but takes the auth-key (per-user keys) as $1.
+# Tracks the PID in $_BENCH_CLIENT_PID so bench_cleanup still works.
 start_client_with_auth_key() {
     local auth_key="$1"
     local client_log="$2"
@@ -307,9 +275,8 @@ start_client_with_auth_key() {
         _BENCH_CLIENT_PID=""
     fi
 
-    # NOTE: --server uses IP_A_SERVER_ADDR (the physical Path-A listen IP, 10.100.0.1),
-    # NOT TUNNEL_SERVER_IP (which is the VPN VIP — that doesn't exist until the tunnel
-    # is up). bench_start_vpn_client also uses IP_A_SERVER_ADDR (bench_env_setup.sh:176).
+    # --server is the physical Path-A IP; TUNNEL_SERVER_IP exists only once
+    # the tunnel is up.
     # shellcheck disable=SC2086
     ip netns exec "$NS_CLIENT" "$MQVPN" --mode client \
         --server "${IP_A_SERVER_ADDR}:${VPN_LISTEN_PORT}" \
@@ -324,10 +291,8 @@ start_client_with_auth_key() {
     return 0
 }
 
-# Convenience: send a control-API command from inside NS_SERVER on 127.0.0.1.
-# Guards against empty responses (which usually mean the server died) so the
-# resulting assertion fails at the source instead of in some downstream JSON
-# parse.
+# Send a control-API command from inside NS_SERVER on 127.0.0.1. An empty
+# response (usually a dead server) fails here, not in a later JSON parse.
 ctrl_local() {
     local r
     r=$(ctrl_send "$NS_SERVER" 127.0.0.1 "$CTRL_PORT" "$1")
@@ -494,10 +459,8 @@ test_phase_b_active_session() {
     fi
     echo "  client connected: OK"
 
-    # Offload counters BEFORE the traffic. The tunnel handshake and the ping
-    # above have already moved all four off zero, so a ">0 afterwards" check
-    # would pass even if post-accept accounting were entirely broken. The
-    # delta below is what actually tests "counting under traffic".
+    # Counters before traffic: the handshake and ping already moved them off
+    # zero, so only the delta tests counting under traffic.
     local resp_pre
     resp_pre=$(ctrl_local '{"cmd":"get_stats"}')
 
@@ -526,14 +489,9 @@ PY
     fi
     echo "  get_stats bytes_total=$bytes_total: OK"
 
-    # Outer-UDP offload counters, under real traffic. Phase H.2 only proves
-    # the four keys exist; this proves they are wired to something that
-    # actually counts during the traffic above — the "present but always 0"
-    # and "counted once at startup, then frozen" classes that the
-    # hand-written get_stats snprintf keeps inviting. Deliberately NOT
-    # asserting a ratio > 1: batching depends on the kernel and the offered
-    # load, and this phase must pass with UdpGso/UdpGro off, where datagrams
-    # and syscalls are exactly equal.
+    # Offload counters must move under traffic (Phase H.2 only checks the
+    # keys exist). No ratio > 1 check: batching depends on the kernel and
+    # load, and with UdpGso/UdpGro off datagrams equal syscalls.
     local offload_check
     offload_check=$(python3 - "$resp_pre" "$resp" <<'PY'
 import json, sys
@@ -581,7 +539,7 @@ if c.get("user") != "alice":
 paths = c.get("paths") or []
 if not paths:
     print("paths empty"); sys.exit(1)
-# pkt_sent is per-path (control_socket.c:169); sum across paths.
+# pkt_sent is per-path (ctrl_cmd_get_status() in control_socket.c); sum across paths.
 total_pkt_sent = sum(p.get("pkt_sent", 0) for p in paths)
 if total_pkt_sent <= 0:
     print(f"total pkt_sent across paths = {total_pkt_sent}"); sys.exit(1)
@@ -625,9 +583,8 @@ PY
     fi
     echo "  byte total grew ($bytes_total -> $bytes_total2): OK"
 
-    # --status CLI must exit 0 AND print non-empty output (run inside NS_SERVER).
-    # run_test calls phase functions via `if "$@"`, which silences `set -e`,
-    # so we cannot rely on it for exit-code propagation; check explicitly.
+    # --status must exit 0 and print output. run_test calls phases via
+    # `if "$@"`, which disables `set -e`, so check explicitly.
     local status_out
     if ! status_out=$(ip netns exec "$NS_SERVER" "$MQVPN" --status --control-port "$CTRL_PORT" 2>&1); then
         echo "  --status CLI exited nonzero: $status_out"; return 1
@@ -649,18 +606,12 @@ PY
 
 # --- Phase C: user lifecycle with immediate-kick on remove_user ---
 
-# `xqc_h3_conn_close` is asynchronous: it queues a CONNECTION_CLOSE frame and
-# only triggers `cb_h3_conn_close` (which removes the entry from
-# `s->sessions[]`) once the close handshake completes. Localhost veth makes
-# this sub-second on a healthy box, but we keep a generous budget so the
-# assertion is "kick happens within a few seconds" rather than a precise
-# timing test.
+# `remove_user` ends the user's session (the entry leaves `s->sessions[]`)
+# before it replies; the budget is slack.
 KICK_OBSERVE_SEC=10
 
-# Helper used by wait_for to poll get_status until n_clients drops to 0.
-# Defined as a named function rather than inlined into `bash -c "..."` because
-# bash does not export shell functions to subshells by default, so embedded
-# `ctrl_local` calls would fail.
+# wait_for helper: get_status shows n_clients == 0. A named function because
+# `bash -c "..."` cannot see unexported shell functions like ctrl_local.
 _phase_c_status_dropped_dave() {
     local r
     r=$(ctrl_local '{"cmd":"get_status"}') || return 1
@@ -724,9 +675,6 @@ test_phase_c_lifecycle() {
     fi
 
     # Within KICK_OBSERVE_SEC: get_status drops dave.
-    # Use the named helper `_phase_c_status_dropped_dave` (defined just above
-    # this phase function) rather than inlining `bash -c "..."` with embedded
-    # ctrl_local references; functions are not exported to subshells.
     if ! wait_for "$KICK_OBSERVE_SEC" _phase_c_status_dropped_dave; then
         echo "  get_status did not drop dave within ${KICK_OBSERVE_SEC}s"
         echo "  --- last 30 lines of $server_log ---"
@@ -743,16 +691,11 @@ test_phase_c_lifecycle() {
     fi
     echo "  inner ping fails after kick: OK"
 
-    # Reconnect attempt with secret_d is rejected.
-    # Asserting only "ping fails" is too weak (client could die for unrelated
-    # reasons). Asserting only client-side log is also weak (we'd be testing the
-    # client's error reporting, not the server's auth-revoke). Assert the
-    # server-side authoritative signal:
-    #   (a) inner ping fails (tunnel never came up)
-    #   (b) get_status still shows zero clients (nobody slipped through auth)
-    #   (c) server log records "authentication failed" (mqvpn_server.c:801) —
-    #       this is the load-bearing assertion that the server rejected the
-    #       request specifically because the credential was revoked.
+    # Reconnect with secret_d is rejected. Assert the server side, not just a
+    # failing ping:
+    #   (a) inner ping fails
+    #   (b) get_status still shows zero clients
+    #   (c) server log has "authentication failed" (svr_connect_ip_on_request())
     local reconnect_log="${LOG_DIR}/phase_c_reconnect.log"
     start_client_with_auth_key secret_d "$reconnect_log" "" || return 1
     sleep 4
@@ -770,9 +713,7 @@ test_phase_c_lifecycle() {
         echo "  reconnect: server reports n_clients=$status_n, expected 0: $resp"; return 1
     fi
 
-    # (c) Server log must contain "authentication failed" emitted from
-    # mqvpn_server.c:801 ("authentication failed: invalid or missing PSK").
-    # `$server_log` was set at the top of this phase function.
+    # (c) Server log must contain "authentication failed".
     if ! grep -q 'authentication failed' "$server_log" 2>/dev/null; then
         echo "  reconnect: server log lacks 'authentication failed' message"
         echo "  --- last 30 lines of $server_log ---"
@@ -810,9 +751,7 @@ test_phase_d_security() {
     if ! assert_json_field "$resp" ok true; then
         echo "  D1 NS_SERVER 127.0.0.1 should succeed: $resp"; return 1
     fi
-    # NS_SERVER's veth IP on Path A is the well-known IP_A_SERVER_ADDR (10.100.0.1).
-    # NB: the device on the server side is VETH_A1, not VETH_A0 — VETH_A0 is moved
-    # to NS_CLIENT at bench_env_setup.sh:79. Use the IP directly to avoid lookups.
+    # Server's Path-A veth IP (VETH_A1 lives in NS_SERVER).
     local server_veth_ip="$IP_A_SERVER_ADDR"
     if ! expect_refused "$NS_CLIENT" "$server_veth_ip" "$CTRL_PORT"; then
         echo "  D1 NS_CLIENT $server_veth_ip:$CTRL_PORT should be refused"; return 1
@@ -931,11 +870,8 @@ test_phase_d_security() {
         d8_holders+=("$!")
     done
 
-    # The original "sleep 0.3 then send 9th" pattern races on busy hosts because
-    # we have no way to poll n_conns from the control API. Instead, retry the
-    # 9th connection up to 20 times (200 ms each = 4 s budget) until we observe
-    # either the expected "too many connections" error OR the budget runs out.
-    # This converges in ≤1 retry on a normal box but tolerates a slow netns boot.
+    # n_conns is not queryable, so retry the 9th connection up to 20 times
+    # (200 ms each) until it gets "too many connections".
     local resp9=""
     local attempts=0
     while (( attempts < 20 )); do
@@ -946,10 +882,8 @@ test_phase_d_security() {
         sleep 0.2
         attempts=$((attempts + 1))
     done
-    # Wait ONLY for the holder PIDs — bare `wait` would also wait on the
-    # mqvpn server (which is also a backgrounded job in this shell) and hang
-    # the test forever. Guard each `wait` with `|| true` because some `nc`
-    # implementations return nonzero when the server closes on empty input.
+    # Wait only for the holders: bare `wait` would also wait on the server.
+    # Some `nc` builds exit nonzero when the server closes, hence `|| true`.
     local h
     for h in "${d8_holders[@]}"; do
         wait "$h" 2>/dev/null || true
@@ -998,9 +932,7 @@ test_phase_e_restart() {
     kill -TERM "$_BENCH_SERVER_PID" 2>/dev/null || true
     wait "$_BENCH_SERVER_PID" 2>/dev/null || true
 
-    # Restart with the IDENTICAL flags. Append (>>) instead of truncate (>)
-    # so the pre-restart log is preserved — useful for post-mortem if the
-    # restart itself fails (we want to see what the original server logged).
+    # Restart with the identical flags; append (>>) to keep the pre-restart log.
     ip netns exec "$NS_SERVER" "$MQVPN" --mode server \
         --listen "0.0.0.0:${VPN_LISTEN_PORT}" \
         --subnet 10.0.0.0/24 \
@@ -1082,7 +1014,7 @@ c = clients[0]
 paths = c.get("paths") or []
 if not paths:
     print("paths empty"); sys.exit(1)
-# pkt_sent is per-path (control_socket.c:169); sum across paths.
+# pkt_sent is per-path (ctrl_cmd_get_status() in control_socket.c); sum across paths.
 total_pkt_sent = sum(p.get("pkt_sent", 0) for p in paths)
 if total_pkt_sent <= 0:
     print(f"total pkt_sent across paths = {total_pkt_sent}"); sys.exit(1)
@@ -1137,13 +1069,10 @@ test_phase_f_scheduler_smoke() {
 
 # ── Phase G: INI-driven control-API enablement (control-plane only) ───────
 #
-# Locks two contracts introduced by file_cfg → main.c integration:
+# Pins two contracts:
 #   1. INI [Control] Listen alone enables the API (no CLI --control-port)
 #   2. Per-field merge: INI port + CLI --control-addr → CLI addr, INI port
-#
-# This is control-plane only — no client connection, no data plane traffic.
-# Runs LAST so it doesn't disrupt the alice/bob server chain that Phases A→F
-# rely on (Phase B explicitly reuses Phase A's server).
+# No client and no data plane traffic.
 test_phase_g_ini_config() {
     local server_log_a="${LOG_DIR}/phase_g_ini_a_server.log"
     local server_log_b="${LOG_DIR}/phase_g_ini_b_server.log"
@@ -1156,12 +1085,9 @@ test_phase_g_ini_config() {
     bench_cleanup
     bench_setup_netns
 
-    # Seed artifacts ONCE. bench_start_vpn_server populates _BENCH_PSK, server.crt,
-    # server.key under a FRESH _BENCH_WORK_DIR (it does mktemp -d at the top), and
-    # starts a server we'll tear down before re-launching with --config. Subsequent
-    # relaunches in this phase use relaunch_server_in_ns, which does NOT re-seed
-    # (re-seeding would invalidate the INI we wrote with the prior PSK and would
-    # also produce a different _BENCH_WORK_DIR).
+    # Seed once: bench_start_vpn_server makes a fresh _BENCH_WORK_DIR and
+    # PSK. Later relaunches use relaunch_server_in_ns, which keeps them, so
+    # the INI written below stays valid.
     echo "  G: seeding cert/key/PSK"
     if ! bench_start_vpn_server >"${server_log_a}.bringup" 2>&1; then
         echo "  bench_start_vpn_server failed for phase G; tail of bringup:" >&2
@@ -1236,30 +1162,19 @@ EOF
     return 0
 }
 
-# ── Phase H: new v0.5.0 control-API commands (build_info / fec_stats / all) ──
+# ── Phase H: get_build_info / get_fec_stats / get_all_fec_stats ──────────
 #
-# Self-contained: own netns + server. The earlier feat-branch revision relied
-# on inheriting an alice-connected server from Phase F, but CI skips F (and B)
-# via MQVPN_E2E_SKIP_PHASES, leaving Phase H to inherit Phase E's
-# kill+restart server. Under sanitizer (ASan/UBSan) builds the kill+restart
-# can leave the control listener not-yet-bound when this phase enters,
-# producing empty/late responses (observed: get_build_info returning empty
-# `version`).
-#
-# Runs BEFORE Phase G (g_ini_config), which is the only remaining phase
-# that tears down its own setup at exit.
+# Self-contained (own netns and server) so it does not depend on phases CI
+# skips via MQVPN_E2E_SKIP_PHASES.
 test_phase_h_new_commands() {
     local server_log="${LOG_DIR}/phase_h_server.log"
 
     bench_cleanup
     bench_setup_netns
 
-    # Mirror phase_g_ini_config's pattern (which passes CI) instead of
-    # start_server_with_flags: seed cert/key/PSK via bench_start_vpn_server,
-    # then relaunch with our explicit flags via relaunch_server_in_ns.
-    # alice is a *registered* auth-table user but is NOT connected (no
-    # client). get_fec_stats user="alice" therefore takes the "user not
-    # found" branch (acceptable per the 3-outcome contract).
+    # Seed cert/key/PSK, then relaunch with explicit flags. alice is a
+    # registered user with no client, so get_fec_stats user="alice" takes
+    # the "user not found" outcome.
     if ! bench_start_vpn_server >"${server_log}.bringup" 2>&1; then
         echo "  Phase H: bench_start_vpn_server failed; tail of bringup:" >&2
         tail -20 "${server_log}.bringup" >&2
@@ -1278,17 +1193,10 @@ test_phase_h_new_commands() {
         return 1
     fi
 
-    # Wait for the control listener to actually accept connections. The
-    # `kill -0` + `sleep 1` inside relaunch_server_in_ns only proves the
-    # process exists; under sanitizer it can take significantly longer for
-    # libevent to bind and start servicing. Poll for up to 5s.
-    #
-    # Use a direct substring match instead of jget — the previous version
-    # called `python3 -c '...' | jget ok` per iteration and at least under
-    # CI sanitizer the subshell composition produced `==` comparisons that
-    # never matched even when the probe clearly contained "ok":true. The
-    # control server's response key order is fixed by control_socket.c, so
-    # a literal substring match is sufficient and avoids the subshell.
+    # relaunch_server_in_ns only proves the process exists; under sanitizer
+    # the control listener can take longer to bind. Poll for up to 5s.
+    # A substring match on the compact reply, not jget: a per-iteration jget
+    # pipeline never matched under CI sanitizer.
     local i probe ready=0
     for i in $(seq 1 25); do
         probe=$(ctrl_send "$NS_SERVER" 127.0.0.1 "$CTRL_PORT" '{"cmd":"get_status"}' 2>/dev/null)
@@ -1327,15 +1235,14 @@ test_phase_h_new_commands() {
     RESP=$(ctrl_local '{"cmd":"get_stats"}')
     assert_json_field "$RESP" ok true        || { echo "FAIL H.2: ok ($RESP)"; return 1; }
     for k in n_clients bytes_tx bytes_rx dgram_sent dgram_recv dgram_lost dgram_acked \
-             udp_tx_sends udp_tx_datagrams udp_rx_receives udp_rx_datagrams uptime_sec; do
+             udp_tx_sends udp_tx_datagrams udp_rx_receives udp_rx_datagrams udp_rx_drops \
+             uptime_sec; do
         local v
         v=$(echo "$RESP" | jget "$k")
         [[ -n "$v" ]] || { echo "FAIL H.2: missing $k in $RESP"; return 1; }
     done
-    # No client is connected in this self-contained phase, so n_clients == 0
-    # and dgram_* may be 0. Only enforce uptime_sec >= 0 (set even on empty
-    # server). The "fields present but always 0" regression class is covered
-    # by Phase B (active session) when not skipped.
+    # No client, so dgram_* may be 0; only check uptime_sec >= 0. Phase B
+    # covers the counters under a live session.
     local UP
     UP=$(echo "$RESP" | jget uptime_sec)
     [[ "$UP" -ge 0 ]] || { echo "FAIL H.2: uptime_sec<0 ($RESP)"; return 1; }
@@ -1438,10 +1345,9 @@ _phase_i_stop_client() {
 }
 
 # _phase_i_order <log> <start_line> <negotiation-ERE>
-# Ordering rule: within the log window after <start_line>, the first
-# negotiation line and (independently) the first secondary-path activation
-# (`path[N] activate:`; only secondary paths log it) must both exist, negotiation first. Prints both
-# line numbers on failure. awk reads to EOF (no early-exit reader).
+# After <start_line>, the first negotiation line and the first secondary-path
+# `path[N] activate:` must both exist, negotiation first. Prints both line
+# numbers on failure. awk reads to EOF (no early-exit reader).
 _phase_i_order() {
     local log="$1" start="$2" neg_re="$3" neg act
     neg=$(tail -n "+$((start + 1))" "$log" | NEG_RE="$neg_re" awk \
@@ -1616,6 +1522,173 @@ test_phase_i_client_scheduler() {
     return 0
 }
 
+# --- Phase J: fixed user IP ---
+
+# _phase_j_status <user>  → prints "<n_entries> <vpn_ip>" for <user> in get_status
+_phase_j_status() {
+    local resp
+    resp=$(ctrl_local '{"cmd":"get_status"}') || return 1
+    python3 - "$resp" "$1" <<'PY'
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    print("0 <unparsable get_status>")
+    sys.exit(0)
+m = [c for c in d.get("clients", []) if c.get("user") == sys.argv[2]]
+print(len(m), m[0].get("vpn_ip", "") if m else "")
+PY
+}
+
+# _phase_j_user_ip_is <user> <ip>  → 0 when exactly one entry of <user> has vpn_ip <ip>
+_phase_j_user_ip_is() {
+    [[ "$(_phase_j_status "$1")" == "1 $2" ]]
+}
+
+# _phase_j_expect_ip <user> <ip>: wait up to 10s, print the real value on failure
+_phase_j_expect_ip() {
+    if wait_for 10 _phase_j_user_ip_is "$1" "$2"; then
+        echo "  get_status: $1 vpn_ip=$2 (one entry) OK"
+        return 0
+    fi
+    echo "  get_status: $1 expected '1 $2'; got '$(_phase_j_status "$1")'; full: $(ctrl_local '{"cmd":"get_status"}')"
+    return 1
+}
+
+# _phase_j_log_has <log> <ERE> <what>: assert match; print the log tail if absent
+_phase_j_log_has() {
+    if wait_for_log "$1" "$2" 10; then
+        echo "  $3: OK"
+        return 0
+    fi
+    echo "  $3: pattern '$2' not in $1; tail:"
+    tail -15 "$1"
+    return 1
+}
+
+# _phase_j_add_user <expected ok true|false> <json>: send add_user, check "ok"
+_phase_j_add_user() {
+    local want="$1" resp
+    resp=$(ctrl_local "$2") || return 1
+    if [[ "$(jget ok <<< "$resp")" != "$want" ]]; then
+        echo "  add_user $2: expected ok=$want; got: $resp"
+        return 1
+    fi
+    echo "  add_user $2 -> ok=$want OK"
+    return 0
+}
+
+test_phase_j_fixed_ip() {
+    local server_log="${LOG_DIR}/phase_j_server.log"
+    local alice_log="${LOG_DIR}/phase_j_alice.log"
+    local alice2_log="${LOG_DIR}/phase_j_alice2.log"
+    local bob_log="${LOG_DIR}/phase_j_bob.log"
+    local carol_log="${LOG_DIR}/phase_j_carol.log"
+    local out got rc n
+
+    # Step 1: fresh netns, alice reserved, bob dynamic.
+    bench_cleanup
+    bench_setup_netns
+    start_server_with_flags "$server_log" \
+        --auth-key "$_BENCH_PSK" --control-port "$CTRL_PORT" \
+        --user alice:secret_a:10.0.0.50 --user bob:secret_b \
+        || { echo "  server failed to start"; return 1; }
+    # Mirrors the argument list in start_server_with_flags.
+    local -a srv_base=(--mode server --listen "0.0.0.0:${VPN_LISTEN_PORT}"
+        --subnet 10.0.0.0/24 --cert "$_BENCH_WORK_DIR/server.crt"
+        --key "$_BENCH_WORK_DIR/server.key" --log-level "$BENCH_LOG_LEVEL"
+        --auth-key "$_BENCH_PSK" --control-port "$CTRL_PORT"
+        --user alice:secret_a:10.0.0.50 --user bob:secret_b)
+
+    # Step 2: alice gets her address; the server reaches it.
+    echo "  J.2 alice gets 10.0.0.50"
+    _phase_i_client_up secret_a "$alice_log" "" || return 1
+    _phase_j_log_has "$alice_log" 'ADDRESS_ASSIGN: IPv4 10\.0\.0\.50/' "J.2 client log" || return 1
+    _phase_j_log_has "$server_log" 'assigned fixed IP 10\.0\.0\.50 to user alice' "J.2 server log" || return 1
+    _phase_j_expect_ip alice 10.0.0.50 || return 1
+    if ! out=$(ip netns exec "$NS_SERVER" ping -c 3 -W 2 10.0.0.50 2>&1); then
+        echo "  J.2 server -> 10.0.0.50 ping failed: $out"
+        return 1
+    fi
+    echo "  J.2 server pings 10.0.0.50: OK"
+
+    # Step 3: takeover. kill -9 sends no close; the reconnect must evict the old session.
+    echo "  J.3 takeover after kill -9"
+    kill -9 "$_BENCH_CLIENT_PID" 2>/dev/null || true
+    wait "$_BENCH_CLIENT_PID" 2>/dev/null || true
+    _BENCH_CLIENT_PID=""
+    _phase_i_client_up secret_a "$alice2_log" "" || return 1
+    _phase_j_log_has "$alice2_log" 'ADDRESS_ASSIGN: IPv4 10\.0\.0\.50/' "J.3 client log" || return 1
+    _phase_j_log_has "$server_log" 'user alice reconnected: closing the previous session holding 10\.0\.0\.50' "J.3 server log" || return 1
+    _phase_j_expect_ip alice 10.0.0.50 || return 1
+    if ! out=$(ip netns exec "$NS_SERVER" ping -c 3 -W 2 10.0.0.50 2>&1); then
+        echo "  J.3 server -> 10.0.0.50 ping failed after takeover: $out"
+        return 1
+    fi
+    echo "  J.3 server pings 10.0.0.50 after takeover: OK"
+
+    # Step 4: bob (dynamic) never gets alice's address.
+    echo "  J.4 bob is not 10.0.0.50"
+    _phase_i_client_up secret_b "$bob_log" "" || return 1
+    got=""
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        got=$(_phase_j_status bob)
+        [[ "$got" == "1 "?* ]] && break
+        sleep 1
+    done
+    if [[ "$got" != "1 "?* || "$got" == "1 10.0.0.50" ]]; then
+        echo "  J.4 bob status '$got' (want one entry with a vpn_ip other than 10.0.0.50)"
+        return 1
+    fi
+    echo "  J.4 bob: '$got' OK"
+    _phase_i_stop_client
+
+    # Step 5: control API reservations.
+    echo "  J.5 control API add_user ip"
+    _phase_j_add_user false '{"cmd":"add_user","name":"carol","key":"secret_c","ip":"10.0.1.5"}' || return 1
+    _phase_j_add_user false '{"cmd":"add_user","name":"carol","key":"secret_c","ip":"10.0.0.50"}' || return 1
+    _phase_j_add_user true '{"cmd":"add_user","name":"carol","key":"secret_c","ip":"10.0.0.60"}' || return 1
+    _phase_i_client_up secret_c "$carol_log" "" || return 1
+    _phase_j_log_has "$carol_log" 'ADDRESS_ASSIGN: IPv4 10\.0\.0\.60/' "J.5 carol client log" || return 1
+    _phase_j_expect_ip carol 10.0.0.60 || return 1
+    _phase_j_add_user true '{"cmd":"add_user","name":"carol","key":"secret_c"}' || return 1
+    sleep 3
+    # No waiting: the client auto-reconnects, so a polled check would hide a cut session.
+    if ! _phase_j_user_ip_is carol 10.0.0.60; then
+        echo "  J.5 carol after key-only add_user: got '$(_phase_j_status carol)', want '1 10.0.0.60'"
+        return 1
+    fi
+    n=$(awk '/ADDRESS_ASSIGN: IPv4/{c++} END{print c+0}' "$carol_log")
+    if [[ "$n" != "1" ]]; then
+        echo "  J.5 carol saw $n ADDRESS_ASSIGN lines (session was cut?); tail:"
+        tail -15 "$carol_log"
+        return 1
+    fi
+    echo "  J.5 key-only add_user kept the session (1 ADDRESS_ASSIGN): OK"
+    _phase_i_stop_client
+
+    # Step 6: a reservation outside the pool refuses to start the server.
+    echo "  J.6 startup refusal"
+    rc=0
+    if relaunch_server_in_ns "${LOG_DIR}/phase_j_server_6.log" "${srv_base[@]}" \
+        --user dave:secret_d:10.0.1.5 2>/dev/null; then
+        # Still alive after 1 s: give it the rest of the 5 s budget to exit.
+        if ! wait_for 4 bash -c "! kill -0 $_BENCH_SERVER_PID"; then
+            echo "  J.6 server still running 5 s after a bad fixed IP; log:"
+            tail -15 "${LOG_DIR}/phase_j_server_6.log"
+            return 1
+        fi
+    fi
+    wait "$_BENCH_SERVER_PID" 2>/dev/null || rc=$?
+    if (( rc == 0 || rc == 127 )); then
+        echo "  J.6 server exit status $rc (0 = clean exit, 127 = not our child), want a real failure"
+        return 1
+    fi
+    _phase_j_log_has "${LOG_DIR}/phase_j_server_6.log" 'fixed IP 10\.0\.1\.5 is not a free client address' "J.6 server log" || return 1
+    echo "  J.6 server refused to start (exit $rc): OK"
+    return 0
+}
+
 # --- Main runner ---
 
 # (empty for this chunk; phases will be wired in their own chunks)
@@ -1629,9 +1702,7 @@ echo " Binary: $MQVPN"
 echo "================================================================"
 
 # Skip a phase if its letter appears in MQVPN_E2E_SKIP_PHASES.
-# phase_g_ini_config must run LAST (re-creates netns, tears down prior state).
-# phase_h_new_commands must run BEFORE g (it reuses the running server that
-# g would otherwise tear down).
+# Phase B reuses Phase A's server; every other phase builds its own netns.
 maybe_run() {
     local label="$1" phase_id="$2"
     shift 2
@@ -1650,6 +1721,7 @@ maybe_run "phase_e restart resilience"             E test_phase_e_restart
 maybe_run "phase_f scheduler matrix smoke"         F test_phase_f_scheduler_smoke
 maybe_run "phase_h new commands (build_info + extended get_stats + fec_stats + all_fec_stats)" H test_phase_h_new_commands
 maybe_run "phase_i per-user scheduler"            I test_phase_i_client_scheduler
+maybe_run "phase_j fixed user IP"                 J test_phase_j_fixed_ip
 maybe_run "phase_g INI-driven control-API config"  G test_phase_g_ini_config   # must be LAST
 
 echo ""

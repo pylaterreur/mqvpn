@@ -5,14 +5,14 @@
 # install.sh — mqvpn server setup for Ubuntu/Debian
 #
 # Usage:
-#   curl -fsSL https://github.com/mp0rta/mqvpn/releases/latest/download/install.sh | sudo bash
+#   curl -fsSL https://github.com/mqvpn/mqvpn/releases/latest/download/install.sh | sudo bash
 #   curl -fsSL .../install.sh | sudo bash -s -- --port 10020 --subnet 10.8.0.0/24
 #   curl -fsSL .../install.sh | sudo bash -s -- --uninstall
 #   curl -fsSL .../install.sh | sudo bash -s -- --purge
 
 set -euo pipefail
 
-REPO="mp0rta/mqvpn"
+REPO="mqvpn/mqvpn"
 INSTALL_PREFIX="/usr/local"
 DEFAULT_PORT=443
 DEFAULT_SUBNET="10.0.0.0/24"
@@ -24,22 +24,17 @@ warn()  { echo "[!] $*" >&2; }
 err()   { echo "[!] $*" >&2; exit 1; }
 
 # Query the latest release version from the GitHub API. $1 = curl timeout
-# in seconds. Prints the bare version (e.g. "0.13.4"); fails (non-zero) or
-# prints nothing on network error or unexpected payload. sed -n prints only
-# on an exact "tag_name": "vX..." match, so a tag without the "v" prefix
-# yields empty output instead of leaking the raw JSON line; escaped quotes
-# inside JSON strings cannot spell a bare "tag_name": key, so the pattern
-# cannot match release-notes text. Reads the stream to EOF (no early-exit
-# reader, no SIGPIPE under pipefail).
+# in seconds. Prints the bare version (e.g. "0.13.4"), or fails / prints
+# nothing on a network error or unexpected payload: sed prints only an exact
+# "tag_name": "vX..." match, which escaped quotes in release notes cannot
+# spell. Reads to EOF (no SIGPIPE under pipefail).
 fetch_latest_version() {
     curl -fsSL --max-time "$1" "https://api.github.com/repos/$REPO/releases/latest" \
         | sed -n 's/.*"tag_name":[[:space:]]*"v\([0-9][^"]*\)".*/\1/p'
 }
 
-# Startup banner -- pure ASCII and colorless on purpose, so it is safe for
-# non-TTY output, NO_COLOR, dumb terminals, and log redirection without any
-# locale or TTY probing. Letterforms follow the mqvpn wordmark; the lone
-# backslash line is the q descender, not a stray character.
+# Startup banner, plain ASCII without color so any terminal or log shows it.
+# The lone backslash line is the q descender.
 print_banner() {
     cat <<'EOF'
 
@@ -114,12 +109,38 @@ done
 
 # --- Uninstall ---
 do_uninstall() {
+    local template link running unit
     info "Stopping mqvpn-server..."
     systemctl stop mqvpn-server 2>/dev/null || true
     systemctl disable mqvpn-server 2>/dev/null || true
 
+    # A client that cannot restore its routes and DNS on stop leaves its unit
+    # failed: report it, since its files are about to go. Then remove the
+    # .wants links that resolve to the template (also --runtime ones);
+    # systemctl disable would miss masked instances and could hit an admin's
+    # own unit. .requires links stay, so dependents keep failing without the
+    # VPN.
+    info "Stopping the mqvpn-client@ instances..."
+    running=$(systemctl list-units --plain --no-legend --state=active 'mqvpn-client@*.service' 2>/dev/null \
+        | cut -d ' ' -f 1) || running=""
+    systemctl stop 'mqvpn-client@*.service' 2>/dev/null || true
+    for unit in $running; do
+        if systemctl --quiet is-failed "$unit"; then
+            warn "$unit failed as it stopped, so its cleanup may be incomplete: see journalctl -u $unit"
+        fi
+    done
+    template=$(readlink -f /lib/systemd/system/mqvpn-client@.service) || template=""
+    for link in /etc/systemd/system/*.wants/mqvpn-client@?*.service \
+        /run/systemd/system/*.wants/mqvpn-client@?*.service; do
+        if [ -n "$template" ] && [ -L "$link" ] && [ "$(readlink -f "$link")" = "$template" ]; then
+            rm -f "$link"
+            info "Removed $link: enable it again after installing mqvpn"
+        fi
+    done
+
     info "Removing files..."
     rm -f "$INSTALL_PREFIX/bin/mqvpn"
+    rm -f "$INSTALL_PREFIX/bin/mqvpn-server-info"
     rm -f "$INSTALL_PREFIX/lib/libmqvpn.so"*
     rm -f "$INSTALL_PREFIX/lib/libxquic.so"
     rm -rf "$INSTALL_PREFIX/lib/mqvpn"
@@ -212,7 +233,16 @@ grep -F "  ${TARBALL}" SHA256SUMS | sha256sum -c --quiet --strict \
     || err "Checksum verification failed"
 tar xzf "$TARBALL"
 
+# Check the binary's shared libraries before placing any file: a minimal
+# image may lack libevent. "|| true": an ldd failure or no match must not
+# trip set -e / pipefail; only the captured "not found" lines decide.
+missing=$(LD_LIBRARY_PATH="$WORK_DIR/lib" ldd bin/mqvpn 2>&1 | grep 'not found' || true)
+[ -z "$missing" ] || err "Missing shared libraries:
+$missing
+Install them first (libevent: apt-get install libevent-2.1-7t64, or libevent-2.1-7 on older releases)"
+
 install -m 755 bin/mqvpn "$INSTALL_PREFIX/bin/mqvpn"
+install -m 755 bin/mqvpn-server-info "$INSTALL_PREFIX/bin/mqvpn-server-info"
 shopt -s nullglob
 libmqvpn_files=(lib/libmqvpn.so.*)
 shopt -u nullglob
@@ -232,6 +262,7 @@ install -m 644 LICENSE                "$INSTALL_PREFIX/share/doc/mqvpn/LICENSE"
 install -m 644 NOTICE                 "$INSTALL_PREFIX/share/doc/mqvpn/NOTICE"
 install -m 644 third-party/xquic.txt     "$INSTALL_PREFIX/share/doc/mqvpn/third-party/xquic.txt"
 install -m 644 third-party/boringssl.txt "$INSTALL_PREFIX/share/doc/mqvpn/third-party/boringssl.txt"
+install -m 644 third-party/qrcodegen.txt "$INSTALL_PREFIX/share/doc/mqvpn/third-party/qrcodegen.txt"
 
 ldconfig
 
@@ -241,12 +272,9 @@ ok "Installed to $INSTALL_PREFIX"
 info "[4/6] Generating TLS certificate..."
 
 mkdir -p /etc/mqvpn
-# Generate self-signed cert ONLY when neither file (or symlink) exists.
-# `-e` so symlinks pointing at certbot/letsencrypt are honored as "exists".
-# - both present: admin set them up (own CA, certbot symlinks, etc.) — skip
-# - neither present: bootstrap with self-signed for first-run convenience
-# - only one present: admin is mid-setup — don't clobber, just warn and let
-#   mqvpn-server fail loudly at startup if the missing one isn't placed
+# Self-signed cert only when neither file (or symlink, hence -e) exists. Both
+# present: the admin's own, skip. Only one: warn and leave it, the server
+# fails at startup if the other is missing.
 crt_exists=0; key_exists=0
 [ -e /etc/mqvpn/server.crt ] && crt_exists=1
 [ -e /etc/mqvpn/server.key ] && key_exists=1
@@ -300,6 +328,7 @@ if [ ! -f /etc/mqvpn/server.conf ]; then
         echo
         echo "[Multipath]"
         echo "Scheduler = wlb"
+        echo "AllowClientScheduler = true"
         echo
         # Server side only offers these; each takes effect for a client that
         # also enables it.
@@ -386,8 +415,6 @@ if [ "$START" -eq 1 ]; then
 
     sleep 1
     if systemctl is-active --quiet mqvpn-server; then
-        SERVER_IP=$(curl -fsSL -4 --max-time 5 ifconfig.me 2>/dev/null || hostname -I | awk '{print $1}')
-
         echo ""
         ok "mqvpn server is running"
         echo ""
@@ -395,10 +422,6 @@ if [ "$START" -eq 1 ]; then
         echo "  Port:      ${PORT}/udp"
         echo "  Subnet:    $SUBNET"
         [ -n "${SUBNET6:-}" ] && echo "  Subnet6:   $SUBNET6"
-        echo ""
-        echo "  Client:"
-        echo "    sudo mqvpn --mode client --server ${SERVER_IP}:${PORT} \\"
-        echo "        --auth-key \"$AUTH_KEY\" --insecure"
         echo ""
     else
         err "mqvpn-server failed to start. Check: journalctl -u mqvpn-server"
@@ -420,3 +443,7 @@ else
     echo "    sudo systemctl enable --now mqvpn-server"
     echo ""
 fi
+
+# Connection link and QR code. PATH is set so mqvpn is found even when sudo
+# strips /usr/local/bin.
+PATH="$INSTALL_PREFIX/bin:$PATH" "$INSTALL_PREFIX/bin/mqvpn-server-info" || true

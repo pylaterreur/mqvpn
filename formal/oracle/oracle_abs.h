@@ -14,7 +14,7 @@
  * generated: path_slot_oracle.inc. "Dom item N" refers to the numbered list
  * in formal/README.md.
  *
- * Consumers define the four accessors path_state_machine.c links against and
+ * Consumers define the three accessors path_state_machine.c links against and
  * record what they observe in oracle_obs (see oracle_obs_t). */
 
 #ifndef MQVPN_FORMAL_ORACLE_ABS_H
@@ -26,15 +26,11 @@
 #include <string.h>
 
 /* ─── The FSM's enums, as the model knows them ───
- * A value appended to one of these enums is in neither PathSlotFsm.tla nor
- * the table, so no row or shape would exercise it. Each switch below lists
- * every enumerator and has no default, and -Wswitch is an error here: gcc
- * and clang reject the unit test's compile with an error that names the new
- * value on the line of its switch, with or without -Wall and -Werror. (CBMC
- * does not check -Wswitch.) The existing pins on the last value of
- * path_lifecycle_t and path_event_t (src/path_state_machine.h:93-99) catch
- * an insertion or a reorder, not an appended value. The functions are never
- * called. */
+ * A value appended to one of these enums is unknown to the model and the
+ * table. Each switch below lists every enumerator with no default and
+ * -Wswitch is an error here, so the unit test fails to compile on the new
+ * value (CBMC does not check -Wswitch). The pins in src/path_state_machine.h
+ * catch an insertion or a reorder, not an append. Never called. */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic error "-Wswitch"
 
@@ -353,8 +349,9 @@ oracle_in_dom(const path_entry_t *p)
 /* ─── Concretization ─── */
 
 /* The canonical concrete slot of an abstract one: the abstraction's fields
- * take the constants above, the state entry is recorded (Dom item 9) and the
- * residence-warn debounce is armed. The frame fields (flags, the byte
+ * take the constants above, the state entry is recorded (Dom item 9), the
+ * residence-warn debounce is armed and a failure cause is set, so that a
+ * clear of either shows. The frame fields (flags, the byte
  * counters, srtt_ms, platform_net_id, local_addr*) stay 0: a handler that
  * reads them, or writes the 0 they already hold, is formal/cbmc/'s to catch,
  * over arbitrary slots. */
@@ -375,6 +372,7 @@ oracle_conc(const oracle_slot_t *a, path_entry_t *p)
     p->path_stable_since_us = a->stable_armed ? ORACLE_T_STABLE : 0;
     p->state_entered_at_us = ORACLE_T_ENTERED;
     p->last_residence_warn_at_us = ORACLE_T_RESIDENCE_WARN;
+    p->fail = MQVPN_PATH_FAIL_SEND;
     if (!a->released) {
         p->ops.struct_size = sizeof(p->ops);
         p->ops.send = oracle_send_stub;
@@ -401,13 +399,10 @@ oracle_conc_now(const path_entry_t *pre, int ev, int ctx)
  * finalises only a CLOSED_DROPPED slot that still owes a release before
  * TRANSPORT_RELEASED. The ctest checks this against the table on every row.
  *
- * The ADD prefix is deliberately not all of add_path's setup. add_path first
- * runs path_entry_init, which zeroes the whole slot (the retry count, the
- * timers and the stamps included) and sets transport_released and
- * CLOSED_FREE, then writes the handle, name, address, net id and flags. The
- * oracle instead starts ADD from every legal CLOSED_FREE slot, a superset of
- * the one path_entry_init leaves, so add_path's slot is covered without
- * modelling those writes: do not add them here. */
+ * The ADD prefix deliberately omits add_path's path_entry_init and its
+ * handle/name/address/net id/flags writes: ADD starts from every legal
+ * CLOSED_FREE slot, a superset of the one path_entry_init leaves, so do not
+ * add them here. */
 static inline int
 oracle_prefix_applies(const oracle_slot_t *pre, int ev)
 {
@@ -446,16 +441,18 @@ oracle_canonical_add_ops(void)
 /* The frame: every path_entry_t field the FSM must not write. The others are
  * checked elsewhere — the abstract slot, the update classes, status (against
  * the row in the unit test, through path_invariant_check in both), the
- * state-entry bookkeeping, ops and ctx.
+ * state-entry bookkeeping, the failure cause (fail), ops and ctx. drop_reason
+ * is written by the client only, so it is in the frame.
  *
- * 304 is the LP64 size. The pin catches a new field that grows the struct,
- * not one of 4 bytes or less placed in one of its three 4-byte padding holes
- * (LP64: after local_addr_len, after flags and after recreate_retries): such
- * a field keeps the size and must be classified here by hand. 32-bit targets
- * lay the struct out differently, so the pin applies to 64-bit builds only
- * and the unit test still builds and runs on armhf or i386. */
-_Static_assert(sizeof(void *) != 8 || sizeof(path_entry_t) == 304,
-               "path_entry_t is no longer 304 bytes (its LP64 size) - classify the new "
+ * 328 is the LP64 size. The pin catches a new field that grows the struct,
+ * not one of 4 bytes or less placed in one of its four 4-byte padding holes
+ * (LP64: after local_addr_len, after flags, after recreate_retries and after
+ * drop_reason at the end): such a field keeps the size and must be
+ * classified here by hand. 32-bit targets lay the struct out differently, so
+ * the pin applies to 64-bit builds only and the unit test still builds and
+ * runs on armhf or i386. */
+_Static_assert(sizeof(void *) != 8 || sizeof(path_entry_t) == 328,
+               "path_entry_t is no longer 328 bytes (its LP64 size) - classify the new "
                "field in formal/oracle/oracle_abs.h");
 
 static inline int
@@ -466,7 +463,23 @@ oracle_frame_eq(const path_entry_t *x, const path_entry_t *y)
            x->local_addr_len == y->local_addr_len &&
            x->platform_net_id == y->platform_net_id && x->flags == y->flags &&
            x->srtt_ms == y->srtt_ms && x->bytes_tx == y->bytes_tx &&
-           x->bytes_rx == y->bytes_rx;
+           x->bytes_rx == y->bytes_rx &&
+           x->send_fail_log_at_us == y->send_fail_log_at_us &&
+           x->send_fail_unlogged == y->send_fail_unlogged &&
+           x->drop_reason == y->drop_reason;
+}
+
+/* set_path_state_with_log clears the failure cause on a state change into
+ * ACTIVE or STANDBY; nothing else within a dispatch writes it (the client
+ * sets it, and drops a SEND when a connection attempt starts, outside any
+ * dispatch). Valid for a recorded entry (Dom item 9), like the
+ * residence-warn debounce below. */
+static inline mqvpn_path_fail_t
+oracle_expected_fail(const path_entry_t *pre, const path_entry_t *post)
+{
+    int came_up = post->state != pre->state &&
+                  (post->state == PATH_LC_ACTIVE || post->state == PATH_LC_STANDBY);
+    return came_up ? MQVPN_PATH_FAIL_NONE : pre->fail;
 }
 
 /* path_mark_state_entry clears the residence-warn debounce on every state
@@ -510,7 +523,7 @@ oracle_event_ctx(int ctx, uint64_t now, uint64_t new_id)
 
 /* One dispatch of ev on p for the client c. c must not be NULL: every
  * production caller passes its client. The FSM never dereferences c, it only
- * hands it to the four accessors, and both checks stub those, so c is
+ * hands it to the three accessors, and both checks stub those, so c is
  * opaque here. */
 static inline void
 oracle_dispatch(mqvpn_client_t *c, path_entry_t *p, int ev, const path_event_ctx_t *e)

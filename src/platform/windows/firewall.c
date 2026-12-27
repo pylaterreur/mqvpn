@@ -7,15 +7,14 @@
  * Uses the Windows Filtering Platform (WFP) to block all outbound traffic
  * except:
  *   - Loopback
- *   - Traffic to the VPN server (UDP on original interface)
+ *   - UDP to the VPN server's address and port, on any interface
  *   - Traffic on the TUN (Wintun) interface
+ *   - DHCP and IPv6 neighbour discovery, so the adapters keep their addresses
+ *     and reach their routers while the block holds
  *
- * All objects are added through a DYNAMIC WFP session. BFE deletes everything
- * a dynamic session added once that session ends, including when the process
- * dies without running cleanup. That matters because WFP objects are static by
- * default and "live until they are deleted, BFE stops, or the system is
- * shutdown" (WFP Object Management) — a crash with static filters leaves the
- * block-all rules in place and cuts the host off until the next reboot.
+ * Everything goes through a DYNAMIC WFP session: BFE deletes what it added
+ * when the session ends, even if the process dies without cleanup. Static
+ * filters would outlive a crash and cut the host off until reboot.
  */
 
 #ifdef _WIN32
@@ -42,11 +41,11 @@ wfp_filter_base(FWPM_FILTER0 *f, const GUID *layer, const GUID *sublayer,
     f->action.type = action;
 }
 
-/* Add a single WFP filter */
+/* Add a single WFP filter; `id` (may be NULL) receives its runtime id */
 static int
-add_filter(platform_win_ctx_t *p, const FWPM_FILTER0 *filter)
+add_filter(platform_win_ctx_t *p, const FWPM_FILTER0 *filter, UINT64 *id)
 {
-    DWORD err = FwpmFilterAdd0(p->wfp_engine, filter, NULL, NULL);
+    DWORD err = FwpmFilterAdd0(p->wfp_engine, filter, NULL, id);
     if (err != ERROR_SUCCESS) {
         LOG_ERR("FwpmFilterAdd0: error %lu", err);
         return -1;
@@ -82,7 +81,7 @@ wfp_add_loopback_permit(platform_win_ctx_t *p)
 
         f.filterCondition = &cond;
         f.numFilterConditions = 1;
-        if (add_filter(p, &f) < 0) return -1;
+        if (add_filter(p, &f, NULL) < 0) return -1;
     }
     return 0;
 }
@@ -113,9 +112,19 @@ wfp_add_iface_permit(platform_win_ctx_t *p)
 
         f.filterCondition = &cond;
         f.numFilterConditions = 1;
-        if (add_filter(p, &f) < 0) return -1;
+        if (add_filter(p, &f, &p->wfp_tun_filter_ids[i]) < 0) return -1;
     }
     return 0;
+}
+
+/* Match UDP only */
+static void
+wfp_cond_udp(FWPM_FILTER_CONDITION0 *c)
+{
+    c->fieldKey = FWPM_CONDITION_IP_PROTOCOL;
+    c->matchType = FWP_MATCH_EQUAL;
+    c->conditionValue.type = FWP_UINT8;
+    c->conditionValue.uint8 = IPPROTO_UDP;
 }
 
 /* PERMIT UDP to VPN server (IPv4 or IPv6, based on server_addr family) */
@@ -127,7 +136,7 @@ wfp_add_server_permit(platform_win_ctx_t *p)
         wfp_filter_base(&f, &FWPM_LAYER_ALE_AUTH_CONNECT_V4, &p->wfp_sublayer_key,
                         L"mqvpn: permit server UDP v4", 13, FWP_ACTION_PERMIT);
 
-        FWPM_FILTER_CONDITION0 conds[2];
+        FWPM_FILTER_CONDITION0 conds[3];
 
         conds[0].fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
         conds[0].matchType = FWP_MATCH_EQUAL;
@@ -140,9 +149,11 @@ wfp_add_server_permit(platform_win_ctx_t *p)
         conds[1].conditionValue.type = FWP_UINT16;
         conds[1].conditionValue.uint16 = (UINT16)p->server_port;
 
+        wfp_cond_udp(&conds[2]);
+
         f.filterCondition = conds;
-        f.numFilterConditions = 2;
-        return add_filter(p, &f);
+        f.numFilterConditions = 3;
+        return add_filter(p, &f, NULL);
     }
 
     if (p->server_addr.ss_family == AF_INET6) {
@@ -150,7 +161,7 @@ wfp_add_server_permit(platform_win_ctx_t *p)
         wfp_filter_base(&f, &FWPM_LAYER_ALE_AUTH_CONNECT_V6, &p->wfp_sublayer_key,
                         L"mqvpn: permit server UDP v6", 13, FWP_ACTION_PERMIT);
 
-        FWPM_FILTER_CONDITION0 conds[2];
+        FWPM_FILTER_CONDITION0 conds[3];
 
         conds[0].fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
         conds[0].matchType = FWP_MATCH_EQUAL;
@@ -163,12 +174,145 @@ wfp_add_server_permit(platform_win_ctx_t *p)
         conds[1].conditionValue.type = FWP_UINT16;
         conds[1].conditionValue.uint16 = (UINT16)p->server_port;
 
+        wfp_cond_udp(&conds[2]);
+
         f.filterCondition = conds;
-        f.numFilterConditions = 2;
-        return add_filter(p, &f);
+        f.numFilterConditions = 3;
+        return add_filter(p, &f, NULL);
     }
 
     return 0; /* unknown family — skip */
+}
+
+/* Match UDP from one local port to one remote port */
+static void
+wfp_cond_udp_ports(FWPM_FILTER_CONDITION0 *c, UINT16 local, UINT16 remote)
+{
+    wfp_cond_udp(&c[0]);
+
+    c[1].fieldKey = FWPM_CONDITION_IP_LOCAL_PORT;
+    c[1].matchType = FWP_MATCH_EQUAL;
+    c[1].conditionValue.type = FWP_UINT16;
+    c[1].conditionValue.uint16 = local;
+
+    c[2].fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
+    c[2].matchType = FWP_MATCH_EQUAL;
+    c[2].conditionValue.type = FWP_UINT16;
+    c[2].conditionValue.uint16 = remote;
+}
+
+/* PERMIT the DHCP client's requests. The block holds while the session
+ * reconnects, which is when an adapter joins a new network: with no lease it
+ * gets no address, and the retry never leaves. As wireguard-windows, only
+ * the broadcast and multicast requests pass, so the ports are no way out to
+ * an arbitrary host; a v4 renewal the block stops falls back to the
+ * broadcast rebind. */
+static int
+wfp_add_dhcp_permit(platform_win_ctx_t *p)
+{
+    /* All_DHCP_Relay_Agents_and_Servers and All_DHCP_Servers (RFC 8415 7.1) */
+    static FWP_BYTE_ARRAY16 dhcp6_dst[2] = {
+        {{0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0, 0x02}},
+        {{0xff, 0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0, 0x03}},
+    };
+    FWPM_FILTER0 f;
+    FWPM_FILTER_CONDITION0 conds[5];
+
+    wfp_filter_base(&f, &FWPM_LAYER_ALE_AUTH_CONNECT_V4, &p->wfp_sublayer_key,
+                    L"mqvpn: permit DHCP v4", 12, FWP_ACTION_PERMIT);
+    wfp_cond_udp_ports(conds, 68, 67);
+    conds[3].fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
+    conds[3].matchType = FWP_MATCH_EQUAL;
+    conds[3].conditionValue.type = FWP_UINT32;
+    conds[3].conditionValue.uint32 = 0xffffffff;
+    f.filterCondition = conds;
+    f.numFilterConditions = 4;
+    if (add_filter(p, &f, NULL) < 0) return -1;
+
+    wfp_filter_base(&f, &FWPM_LAYER_ALE_AUTH_CONNECT_V6, &p->wfp_sublayer_key,
+                    L"mqvpn: permit DHCP v6", 12, FWP_ACTION_PERMIT);
+    wfp_cond_udp_ports(conds, 546, 547);
+    for (int i = 0; i < 2; i++) { /* the same field twice is an OR */
+        conds[3 + i].fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
+        conds[3 + i].matchType = FWP_MATCH_EQUAL;
+        conds[3 + i].conditionValue.type = FWP_BYTE_ARRAY16_TYPE;
+        conds[3 + i].conditionValue.byteArray16 = &dhcp6_dst[i];
+    }
+    f.filterCondition = conds;
+    f.numFilterConditions = 5;
+    return add_filter(p, &f, NULL);
+}
+
+/* PERMIT the ICMPv6 that keeps an IPv6 link working, the same types as the
+ * Linux and macOS kill switches: router solicitation (133), neighbour
+ * solicitation and advertisement (135, 136) and the MLD reports (131, 143) a
+ * snooping switch needs before it delivers solicitations to us (RFC 4890
+ * section 4.4.1). Without them the router's address cannot be resolved and no
+ * IPv6 packet leaves, the ones to the server included. At the ALE layers the
+ * ICMP type is matched as the local port (fwpmu.h: FWPM_CONDITION_ICMP_TYPE),
+ * and conditions on one field are ORed. */
+static int
+wfp_add_icmp6_permit(platform_win_ctx_t *p)
+{
+    static const UINT16 types[] = {133, 135, 136, 131, 143};
+    enum { N_TYPES = sizeof(types) / sizeof(*types) };
+
+    FWPM_FILTER0 f;
+    wfp_filter_base(&f, &FWPM_LAYER_ALE_AUTH_CONNECT_V6, &p->wfp_sublayer_key,
+                    L"mqvpn: permit ICMPv6 neighbour discovery", 12, FWP_ACTION_PERMIT);
+
+    FWPM_FILTER_CONDITION0 conds[1 + N_TYPES];
+    conds[0].fieldKey = FWPM_CONDITION_IP_PROTOCOL;
+    conds[0].matchType = FWP_MATCH_EQUAL;
+    conds[0].conditionValue.type = FWP_UINT8;
+    conds[0].conditionValue.uint8 = IPPROTO_ICMPV6;
+    for (int i = 0; i < N_TYPES; i++) {
+        conds[1 + i].fieldKey = FWPM_CONDITION_ICMP_TYPE;
+        conds[1 + i].matchType = FWP_MATCH_EQUAL;
+        conds[1 + i].conditionValue.type = FWP_UINT16;
+        conds[1 + i].conditionValue.uint16 = types[i];
+    }
+
+    f.filterCondition = conds;
+    f.numFilterConditions = 1 + N_TYPES;
+    return add_filter(p, &f, NULL);
+}
+
+/* The TUN permits match the adapter's LUID, and a reconnect creates a new
+ * adapter. Swap them in one transaction; everything else, the block included,
+ * stays as it is. */
+static int
+wfp_rekey_tun(platform_win_ctx_t *p)
+{
+    DWORD err = FwpmTransactionBegin0(p->wfp_engine, 0);
+    if (err != ERROR_SUCCESS) {
+        LOG_ERR("FwpmTransactionBegin0: error %lu", err);
+        return -1;
+    }
+
+    int n = p->n_wfp_filters;
+    for (int i = 0; i < 2; i++) {
+        err = FwpmFilterDeleteById0(p->wfp_engine, p->wfp_tun_filter_ids[i]);
+        if (err != ERROR_SUCCESS && err != FWP_E_FILTER_NOT_FOUND) {
+            LOG_ERR("FwpmFilterDeleteById0: error %lu", err);
+            goto rollback;
+        }
+    }
+    p->n_wfp_filters -= 2;
+    if (wfp_add_iface_permit(p) < 0) goto rollback;
+
+    err = FwpmTransactionCommit0(p->wfp_engine);
+    if (err != ERROR_SUCCESS) {
+        LOG_ERR("FwpmTransactionCommit0: error %lu", err);
+        goto rollback;
+    }
+    LOG_INF("kill switch follows the new TUN");
+    return 0;
+
+rollback:
+    FwpmTransactionAbort0(p->wfp_engine);
+    p->n_wfp_filters = n;
+    return -1;
 }
 
 /* BLOCK all other outbound (IPv4 + IPv6) */
@@ -189,7 +333,7 @@ wfp_add_block_all(platform_win_ctx_t *p)
         wfp_filter_base(&f, layers[i], &p->wfp_sublayer_key, names[i], 1,
                         FWP_ACTION_BLOCK);
         f.numFilterConditions = 0;
-        if (add_filter(p, &f) < 0) return -1;
+        if (add_filter(p, &f, NULL) < 0) return -1;
     }
     return 0;
 }
@@ -210,7 +354,7 @@ win_setup_killswitch(platform_win_ctx_t *p)
         return -1;
     }
 
-    if (p->killswitch_active) return 0;
+    if (p->killswitch_active) return wfp_rekey_tun(p);
 
     DWORD err;
 
@@ -255,9 +399,11 @@ win_setup_killswitch(platform_win_ctx_t *p)
 
     p->n_wfp_filters = 0;
 
-    /* Add filters: permit loopback → permit TUN → permit server → block all */
+    /* Add filters: permit loopback → permit TUN → permit server → permit DHCP
+     * and ICMPv6 neighbour discovery → block all */
     if (wfp_add_loopback_permit(p) < 0 || wfp_add_iface_permit(p) < 0 ||
-        wfp_add_server_permit(p) < 0 || wfp_add_block_all(p) < 0) {
+        wfp_add_server_permit(p) < 0 || wfp_add_dhcp_permit(p) < 0 ||
+        wfp_add_icmp6_permit(p) < 0 || wfp_add_block_all(p) < 0) {
         FwpmTransactionAbort0(p->wfp_engine);
         FwpmEngineClose0(p->wfp_engine);
         p->wfp_engine = NULL;
@@ -288,23 +434,15 @@ win_cleanup_killswitch(platform_win_ctx_t *p)
      * an RPC context handle, and its state after a failed close is undefined. */
     if (p->wfp_close_failed) return;
 
-    /* Closing the engine ends the dynamic session, which deletes the sublayer
-     * and every filter in it.
-     *
-     * WFP has no cascade delete: "An object cannot be deleted until all
-     * objects that reference it have first been deleted" (WFP Object
-     * Management), and every filter references the sublayer it was added to.
-     * Deleting the sublayer on its own therefore leaves the filters — and the
-     * block-all rules among them — in place. */
+    /* Closing the engine ends the dynamic session, deleting the sublayer and
+     * its filters. (Deleting only the sublayer would not: WFP has no cascade
+     * delete.) */
     DWORD err = FwpmEngineClose0(p->wfp_engine);
     if (err != ERROR_SUCCESS) {
-        /* The session may still be blocking everything, and nothing can reach
-         * it any more: the handle is the only reference to it, and the next
-         * setup overwrites wfp_sublayer_key with a fresh GUID. Keep
-         * wfp_engine and killswitch_active set so no second session is stacked
-         * on the stale one, and let the caller end the process — the one
-         * remedy that always works, because BFE runs down a dynamic session
-         * when its owner dies. That is why the session is dynamic at all. */
+        /* The session may still block everything and can no longer be
+         * reached. Keep wfp_engine and killswitch_active set so no second
+         * session stacks on it, and let the caller exit: BFE removes a
+         * dynamic session when its owner dies. */
         p->wfp_close_failed = 1;
         LOG_ERR("FwpmEngineClose0: error %lu; kill switch filters are still "
                 "live and can no longer be addressed — shutting down so BFE "

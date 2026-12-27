@@ -51,6 +51,7 @@ import com.mqvpn.app.data.applySplitChoice
 import com.mqvpn.app.data.splitChoice
 import com.mqvpn.app.ui.LogEvent
 import com.mqvpn.app.ui.MqvpnViewModel
+import com.mqvpn.app.ui.PasteLinkButton
 import com.mqvpn.app.ui.SettingsViewModel
 import com.mqvpn.app.ui.components.Hairline
 import com.mqvpn.app.ui.components.LAST_PATH_CAPTION
@@ -75,6 +76,7 @@ fun SettingsScreen(
     vm: MqvpnViewModel,
     settingsVm: SettingsViewModel,
     onNavigate: (String) -> Unit,
+    onOpenPaths: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val c = LocalMqColors.current
@@ -92,7 +94,7 @@ fun SettingsScreen(
     val addrText by settingsVm.addressText.collectAsStateWithLifecycle()
     val addr = addrText
         ?: if (s.serverAddress.isBlank()) "" else ServerAddressField.format(s.serverAddress, s.serverPort)
-    var keyShown by rememberSaveable { mutableStateOf(false) }
+    val keyShown by settingsVm.keyShown.collectAsStateWithLifecycle()
     var advOpen by rememberSaveable { mutableStateOf(false) }
     var logOpen by rememberSaveable { mutableStateOf(false) }
     var btBlocked by rememberSaveable { mutableStateOf(false) }
@@ -112,6 +114,8 @@ fun SettingsScreen(
             SectionLabel("Server")
             MqCard(padding = PaddingValuesRows) {
                 Column {
+                    PasteLinkButton(settingsVm)
+                    Hairline()
                     Column(Modifier.padding(vertical = 8.dp)) {
                         OutlinedTextField(
                             value = addr,
@@ -151,13 +155,22 @@ fun SettingsScreen(
                             enabled = editable,
                             visualTransformation = if (keyShown) VisualTransformation.None else PasswordVisualTransformation(),
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                            trailingIcon = { TextButton({ keyShown = !keyShown }) { Text(if (keyShown) "Hide" else "Show", color = c.accent, fontSize = 12.sp) } },
+                            trailingIcon = { TextButton(settingsVm::toggleKeyShown) { Text(if (keyShown) "Hide" else "Show", color = c.accent, fontSize = 12.sp) } },
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
                     Hairline()
-                    ToggleRow("Trust self-signed certificate", "Only for test servers you own", s.insecure, editable, last = true) { v ->
-                        settingsVm.update { it.copy(insecure = v) }
+                    if (s.serverPin.isNotEmpty()) {
+                        Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Server key pinned", color = c.text, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                            TextButton({ settingsVm.update { it.copy(serverPin = "") } }, enabled = editable) {
+                                Text("Remove", color = c.accent, fontSize = 12.sp)
+                            }
+                        }
+                    } else {
+                        ToggleRow("Trust self-signed certificate", "Only for test servers you own", s.insecure, editable, last = true) { v ->
+                            settingsVm.update { it.copy(insecure = v) }
+                        }
                     }
                 }
             }
@@ -199,6 +212,12 @@ fun SettingsScreen(
                                     modifier = Modifier.padding(start = 26.dp).clickable { onNavigate("redundantDetail") },
                                 )
                             }
+                            if (opt == SplitChoice.BACKUP && opt == choice) {
+                                Text(
+                                    "Choose backup connections ›", color = c.accent, fontSize = 12.sp,
+                                    modifier = Modifier.padding(start = 26.dp).clickable(onClick = onOpenPaths),
+                                )
+                            }
                         }
                     }
                     Hairline()
@@ -215,7 +234,12 @@ fun SettingsScreen(
                         "Carry TCP over its own lane — " + s.hybridTcpModeEnum().name.lowercase().replaceFirstChar(Char::uppercase),
                         s.hybridEnabled, editable, last = false, onOpen = { onNavigate("hybridDetail") },
                     ) { v -> settingsVm.update { it.copy(hybridEnabled = v) } }
-                    ToggleRow("Bluetooth connections", "Allow a paired phone's internet as an extra path", s.bluetoothPathEnabled, editable, last = true) { v ->
+                    ToggleRow(
+                        "Adjust packet size automatically",
+                        "For networks that drop large packets. The server must have PMTUD on too.",
+                        s.pmtud, editable, last = false,
+                    ) { v -> settingsVm.update { it.copy(pmtud = v) } }
+                    ToggleRow("Bluetooth connections", "Allow a paired phone's internet as an extra path", s.bluetoothPathEnabled, editable, last = false) { v ->
                         // Same rule as Paths: never leave zero enabled connections.
                         if (v || s.copy(bluetoothPathEnabled = false).pathPolicyValid()) {
                             btBlocked = false
@@ -223,6 +247,20 @@ fun SettingsScreen(
                         } else btBlocked = true
                     }
                     if (btBlocked) Text(LAST_PATH_CAPTION, color = c.red, fontSize = 11.sp, modifier = Modifier.padding(bottom = 8.dp))
+                    Column(Modifier.padding(vertical = 8.dp)) {
+                        OutlinedTextField(
+                            value = s.dnsServers,
+                            onValueChange = { t -> settingsVm.update { it.copy(dnsServers = t) } },
+                            label = { Text("DNS servers") },
+                            placeholder = { Text("8.8.8.8, 1.1.1.1") },
+                            supportingText = { Text(errors["dnsServers"] ?: "IPv4 or IPv6 addresses, comma-separated. Leave empty for the default.") },
+                            isError = errors.containsKey("dnsServers"),
+                            singleLine = true,
+                            enabled = editable,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
             }
         }
@@ -266,6 +304,7 @@ private val SPLIT_OPTIONS = listOf(
         SplitChoice.REDUNDANT, "Redundant",
         "— sends UDP uploads on every connection at once, for streams that tolerate duplicates (SRT, RIST, RTP); uses more data",
     ),
+    Triple(SplitChoice.BACKUP, "Backup", "— backup connections stay idle until the others fail"),
 )
 
 @Composable

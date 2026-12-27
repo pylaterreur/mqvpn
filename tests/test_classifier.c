@@ -2,7 +2,7 @@
 // Copyright (c) 2026 mp0rta and mqvpn contributors
 
 /*
- * test_classifier.c — unit tests for the hybrid-mode ingress classifier (H1):
+ * test_classifier.c — unit tests for the hybrid-mode ingress classifier:
  * lane selection (TCP / DGRAM / RAW) + hybrid config default/validate.
  *
  * Build: see CMakeLists.txt (test_classifier target)
@@ -97,12 +97,10 @@ build_v6(uint8_t *buf, uint8_t next_header, uint16_t sport, uint16_t dport)
     return 60;
 }
 
-/* Build a v6 packet whose BASE Next Header (offset 6) is an extension header
- * (Hop-by-Hop Options, hdr_ext_len=0 -> 8-byte ext header) with TCP reached
- * through it. mqvpn_parse_l3l4 walks the chain and still verdicts this
- * MQVPN_L4_TCP, but the base NH isn't TCP — used to test the base-NH==TCP
- * gate (lwIP's netif input path pre-accept-drops anything it can't strip
- * inline, orphaning a would-be PENDING_ACCEPT slot). */
+/* A v6 packet whose base Next Header is an 8-byte Hop-by-Hop header with TCP
+ * behind it. mqvpn_parse_l3l4 still says MQVPN_L4_TCP; it tests the
+ * base-NH==TCP gate (lwIP drops such packets before accept, orphaning a
+ * PENDING_ACCEPT slot). */
 static size_t
 build_v6_ext_then_tcp(uint8_t *buf, uint16_t sport, uint16_t dport)
 {
@@ -123,11 +121,8 @@ build_v6_ext_then_tcp(uint8_t *buf, uint16_t sport, uint16_t dport)
     return 68;      /* 40 (v6 fixed hdr) + 8 (ext hdr) + 20 (TCP hdr) */
 }
 
-/* Build a direct v6 TCP packet (base NH == TCP, no ext headers) with
- * fully-specified 16-byte src/dst addresses — needed for the address-class
- * ineligibility gate tests (v4-mapped / multicast / unspecified), where
- * build_v6's hardcoded 2001:.../2002:... addresses can't express the needed
- * bit patterns. */
+/* A direct v6 TCP packet with caller-chosen addresses, for the address-class
+ * gates (v4-mapped / multicast / unspecified) that build_v6 cannot express. */
 static size_t
 build_v6_tcp_addrs(uint8_t *buf, const uint8_t src[16], const uint8_t dst[16],
                    uint16_t sport, uint16_t dport)
@@ -262,11 +257,107 @@ test_classify_tunnel_subnet_tcp_raw(void)
                   "v4 udp dst in tunnel subnet -> dgram unchanged");
 }
 
-/* mqvpn_tunnel_subnet_learn{,_v6}: the ADDRESS_ASSIGN → tunnel-subnet
- * widening rule, pinned at host-unit level (the e2e-only alternative would
- * let a "simplification" that honors the wire /32 verbatim pass ctest while
- * silently breaking the tunnel-subnet exclusion in deployment — the /32 is
- * this client's own address, never the pool subnet). */
+/* One learned entry: `want` NULL means unset (family 0), otherwise the
+ * family, /32 or /128 and the exact bytes. */
+static void
+check_dialed_entry(const mqvpn_cidr_entry_t *e, int family, const uint8_t *want,
+                   const char *msg)
+{
+    if (!want) {
+        ASSERT_EQ_INT(e->family, 0, msg);
+        return;
+    }
+    int n = family == 6 ? 16 : 4;
+    ASSERT_EQ_INT(e->family, family, msg);
+    ASSERT_EQ_INT(e->prefix_len, family == 6 ? 128 : 32, msg);
+    ASSERT_EQ_INT(memcmp(e->net, want, (size_t)n), 0, msg);
+}
+
+/* The server address the client dialed (client_server_addr) stays RAW, like
+ * the tunnel subnet: the server refuses its own addresses on the TCP lane,
+ * while RAW reaches it as with hybrid off. Learned per family; a re-learn
+ * to the other family drops the old entry. */
+static void
+test_classify_dialed_server_tcp_raw(void)
+{
+    uint8_t buf[64];
+    mqvpn_flow_key_t k;
+    size_t n = build_v4_tcp(buf, 2222, 80, 0); /* dst 10.0.0.2 */
+    mqvpn_hybrid_config_t pol = make_pol(1, MQVPN_HYBRID_TCP_STREAM);
+    mqvpn_cidr_entry_t *e = pol.client_server_addr;
+    const uint8_t srv4[4] = {10, 0, 0, 2};
+    /* 2001:db8::1: neither 6to4 nor NAT64, so it carries no IPv4 address. */
+    const uint8_t srv6[16] = {0x20, 0x01, 0x0d, 0xb8, [15] = 1};
+
+    mqvpn_dialed_server_learn(4, srv4, e);
+    check_dialed_entry(&e[0], 4, srv4, "dialed v4: v4 entry");
+    check_dialed_entry(&e[1], 6, NULL, "dialed v4: v6 entry unset");
+    ASSERT_EQ_INT(mqvpn_hybrid_classify(buf, n, &pol, &k), MQVPN_LANE_RAW,
+                  "v4 tcp to the dialed server + stream -> raw");
+    pol.tcp_mode = MQVPN_HYBRID_TCP_AUTO;
+    ASSERT_EQ_INT(mqvpn_hybrid_classify(buf, n, &pol, &k), MQVPN_LANE_RAW,
+                  "v4 tcp to the dialed server + auto -> raw");
+    pol.tcp_mode = MQVPN_HYBRID_TCP_STREAM;
+
+    /* Any other address keeps the lane: the client cannot know the server's
+     * other addresses. */
+    buf[19] = 3; /* dst 10.0.0.3 */
+    ASSERT_EQ_INT(mqvpn_hybrid_classify(buf, n, &pol, &k), MQVPN_LANE_TCP,
+                  "v4 tcp to another address -> tcp");
+    buf[19] = 2;
+
+    /* A v4-mapped dialed address is the IPv4 host it names. */
+    const uint8_t mapped[16] = {[10] = 0xff, [11] = 0xff, [12] = 10, [15] = 2};
+    mqvpn_dialed_server_learn(6, mapped, e);
+    check_dialed_entry(&e[0], 4, srv4, "dialed v4-mapped: v4 entry");
+    check_dialed_entry(&e[1], 6, NULL, "dialed v4-mapped: v6 entry unset");
+    ASSERT_EQ_INT(mqvpn_hybrid_classify(buf, n, &pol, &k), MQVPN_LANE_RAW,
+                  "v4-mapped dialed address -> v4 tcp to it raw");
+
+    /* Re-learn as plain IPv6 (a re-resolve to the other family): the v6
+     * address goes RAW and the IPv4 entry is cleared, not refilled. */
+    uint8_t buf6[80];
+    size_t n6 = build_v6(buf6, 6, 4444, 8080);
+    memcpy(buf6 + 24, srv6, 16); /* dst 2001:db8::1 */
+    mqvpn_dialed_server_learn(6, srv6, e);
+    check_dialed_entry(&e[1], 6, srv6, "dialed v6: v6 entry");
+    check_dialed_entry(&e[0], 4, NULL, "dialed v6: v4 entry cleared");
+    ASSERT_EQ_INT(mqvpn_hybrid_classify(buf6, n6, &pol, &k), MQVPN_LANE_RAW,
+                  "v6 tcp to the dialed server -> raw");
+    ASSERT_EQ_INT(mqvpn_hybrid_classify(buf, n, &pol, &k), MQVPN_LANE_TCP,
+                  "v4 entry dropped after the v6 re-learn -> tcp");
+
+    /* A DNS64 answer (NAT64 64:ff9b::/96): apps in the tunnel reach the
+     * server by the IPv4 address inside it, so that stays RAW too, along
+     * with the dialed IPv6 address itself. */
+    const uint8_t nat64[16] = {0x00, 0x64, 0xff, 0x9b, [12] = 10, [15] = 2};
+    mqvpn_dialed_server_learn(6, nat64, e);
+    check_dialed_entry(&e[1], 6, nat64, "dialed NAT64: v6 entry");
+    check_dialed_entry(&e[0], 4, srv4, "dialed NAT64: IPv4 inside it");
+    ASSERT_EQ_INT(mqvpn_hybrid_classify(buf, n, &pol, &k), MQVPN_LANE_RAW,
+                  "v4 tcp to the IPv4 inside a dialed NAT64 address -> raw");
+    buf[19] = 3;
+    ASSERT_EQ_INT(mqvpn_hybrid_classify(buf, n, &pol, &k), MQVPN_LANE_TCP,
+                  "v4 tcp to another address after a NAT64 dial -> tcp");
+    buf[19] = 2;
+
+    /* An unknown family clears both entries, including the IPv4 one the
+     * NAT64 step just filled. */
+    mqvpn_dialed_server_learn(0, NULL, e);
+    check_dialed_entry(&e[0], 4, NULL, "cleared: v4 entry");
+    check_dialed_entry(&e[1], 6, NULL, "cleared: v6 entry");
+    ASSERT_EQ_INT(mqvpn_hybrid_classify(buf, n, &pol, &k), MQVPN_LANE_TCP,
+                  "cleared dialed address -> v4 tcp");
+
+    /* UDP to the dialed address is untouched (DGRAM never meets the ACL). */
+    mqvpn_dialed_server_learn(4, srv4, e);
+    n = build_v4_udp(buf, 1111, 443, 0, 17); /* dst 10.0.0.2 */
+    ASSERT_EQ_INT(mqvpn_hybrid_classify(buf, n, &pol, &k), MQVPN_LANE_DGRAM,
+                  "v4 udp to the dialed server -> dgram unchanged");
+}
+
+/* mqvpn_tunnel_subnet_learn{,_v6}: ADDRESS_ASSIGN's /32 is this client's own
+ * address, never the pool subnet, so it must be widened. */
 static void
 test_tunnel_subnet_learn(void)
 {
@@ -298,9 +389,8 @@ test_tunnel_subnet_learn(void)
     ASSERT_EQ_INT(e.prefix_len, 16, "/16 honored: prefix_len /16");
     ASSERT_EQ_INT(e.net[1], 0, "/16 honored: net[1] 0 (masked off)");
 
-    /* Degenerate prefix <= 0: family stays 0 — the "not learned" sentinel
-     * that keeps the classifier gate OFF (mqvpn_cidr_match's own family
-     * check, no separate caller-side guard needed anymore). */
+    /* Degenerate prefix <= 0: family stays 0, the "not learned" value that
+     * mqvpn_cidr_match never matches, so the gate stays off. */
     mqvpn_tunnel_subnet_learn(ip, 0, &e);
     ASSERT_EQ_INT(e.family, 0, "/0 -> unset sentinel");
     mqvpn_tunnel_subnet_learn(ip, -1, &e);
@@ -380,10 +470,8 @@ test_cidr_match_family_strict(void)
     ASSERT_EQ_INT(mqvpn_cidr_match(&e6, 6, gua), 0, "2001.. not in fd00::/8");
     ASSERT_EQ_INT(mqvpn_cidr_match(&e6, 4, v4in), 0, "v6 entry never matches v4 key");
 
-    /* Non-byte-aligned prefixes drive mqvpn_cidr_match's partial-byte branch
-     * on BOTH sides of the boundary (the existing /24 /8 /4 cases only cover
-     * a byte boundary or a single positive /4 partial match). /12 splits
-     * byte 1 with mask 0xF0; /10 splits byte 1 with mask 0xC0. */
+    /* Non-byte-aligned prefixes hit the partial-byte branch on both sides:
+     * /12 masks byte 1 with 0xF0, /10 with 0xC0. */
     mqvpn_cidr_entry_t e12 = {4, 12, {172, 16}}; /* 172.16.0.0/12 */
     uint8_t in12[16] = {172, 16, 5, 1};          /* 172.16.5.1 — inside */
     uint8_t out12[16] = {172, 32, 0, 1}; /* 172.32.0.1 — outside (32&0xF0 != 16) */
@@ -403,11 +491,8 @@ test_cidr_match_family_strict(void)
     ASSERT_EQ_INT(mqvpn_cidr_match(&unset, 4, v4in), 0, "unset matches nothing v4");
     ASSERT_EQ_INT(mqvpn_cidr_match(&unset, 6, ula), 0, "unset matches nothing v6");
 
-    /* prefix_len == 0 with a REAL family (e.g. a parsed "0.0.0.0/0" / "::/0")
-     * is the "match everything" row — a DISTINCT bit pattern from the
-     * family==0 unset sentinel above (the whole point of the redesign). The
-     * family gate still applies: a v4 /0 never swallows a v6 key, and vice
-     * versa. Pinned because the docstrings lean on this distinction. */
+    /* prefix_len == 0 with a real family ("0.0.0.0/0", "::/0") matches
+     * everything of that family, unlike the family==0 unset entry above. */
     mqvpn_cidr_entry_t allv4 = {4, 0, {0}};
     ASSERT_EQ_INT(mqvpn_cidr_match(&allv4, 4, v4in), 1, "v4 /0 matches arbitrary v4");
     ASSERT_EQ_INT(mqvpn_cidr_match(&allv4, 4, v4out), 1, "v4 /0 matches any v4");
@@ -419,10 +504,9 @@ test_cidr_match_family_strict(void)
     ASSERT_EQ_INT(mqvpn_cidr_match(&allv6, 4, v4in), 0, "v6 /0 still misses a v4 key");
 }
 
-/* mqvpn_parse_cidr: family auto-detected by ':', prefix-range validated per
- * family, net[] pre-masked, and a full-form v6 literal must fit the grown
- * parse buffer (this exact string is 43 chars — the bug this test pins is a
- * too-small buf[] silently rejecting it as "too long"). */
+/* mqvpn_parse_cidr: family detected by ':', prefix range checked per family,
+ * net[] pre-masked, and a 43-char full-form v6 literal is not rejected as too
+ * long. */
 static void
 test_parse_cidr(void)
 {
@@ -483,9 +567,8 @@ test_parse_cidr(void)
     ASSERT_EQ_INT(mqvpn_parse_cidr("10.0.0.0/24", NULL), -1, "NULL out rejected");
 }
 
-/* v6 TCP is no longer forced to RAW (the v1 restriction is lifted): it gets
- * the same enabled/tcp_mode/tunnel-subnet gates as v4 TCP, matched against
- * client_tunnel_subnet[1] (the v6 entry) instead of [0]. */
+/* v6 TCP gets the same enabled/tcp_mode/tunnel-subnet gates as v4 TCP,
+ * matched against client_tunnel_subnet[1] (the v6 entry). */
 static void
 test_classify_v6_tcp_tunnel_subnet(void)
 {
@@ -494,9 +577,7 @@ test_classify_v6_tcp_tunnel_subnet(void)
     size_t n = build_v6(buf, 6, 4444, 8080); /* direct TCP, dst 2002:... */
     mqvpn_hybrid_config_t pol = make_pol(1, MQVPN_HYBRID_TCP_STREAM);
 
-    /* No v6 tunnel subnet learned (family 0 unset sentinel): gate off,
-     * verdict is TCP — this is the case the old v1 guard used to force to
-     * RAW unconditionally. */
+    /* No v6 tunnel subnet learned (family 0): gate off, verdict is TCP. */
     ASSERT_EQ_INT(mqvpn_hybrid_classify(buf, n, &pol, &k), MQVPN_LANE_TCP,
                   "v6 tcp enabled+stream, no tunnel subnet -> tcp");
     ASSERT_EQ_INT(k.ip_version, 6, "v6 tcp key version");
@@ -527,9 +608,9 @@ test_classify_v6_tcp_tunnel_subnet(void)
                   "v4 tcp unaffected by v6 tunnel subnet entry");
 }
 
-/* base-NH==TCP gate (spec §3.C): mqvpn_parse_l3l4 walks the v6 ext-header
- * chain to reach TCP, so MQVPN_L4_TCP alone doesn't mean lwIP can actually
- * PRE-ACCEPT the flow — only a direct (no ext headers) TCP packet can. */
+/* base-NH==TCP gate: mqvpn_parse_l3l4 walks the v6 ext-header chain, so
+ * MQVPN_L4_TCP alone does not mean lwIP can accept the flow; only a direct
+ * TCP packet can. */
 static void
 test_classify_v6_tcp_base_nh_gate(void)
 {
@@ -549,9 +630,8 @@ test_classify_v6_tcp_base_nh_gate(void)
                   "v6 tcp base NH == TCP -> tcp");
 }
 
-/* address-class pre-accept-drop guard (spec §3.C rev7/rev8): each case here
- * mirrors a concrete lwIP pre-accept drop site that would otherwise orphan a
- * PENDING_ACCEPT slot, so the classifier routes it RAW instead of laning it. */
+/* address-class guard: each case mirrors an lwIP pre-accept drop that would
+ * orphan a PENDING_ACCEPT slot, so the classifier sends it RAW. */
 static void
 test_classify_v6_address_class_ineligible(void)
 {
@@ -593,10 +673,8 @@ test_classify_v6_address_class_ineligible(void)
     ASSERT_EQ_INT(mqvpn_hybrid_classify(buf, n, &pol, &k), MQVPN_LANE_RAW,
                   "v6 tcp unspecified src -> raw");
 
-    /* Deliberate asymmetry: the unspecified check is SOURCE-only. A clean
-     * src with an unspecified (::) DESTINATION stays eligible (LANE_TCP) —
-     * pins the guard so a future edit that wrongly adds is_unspecified(dst)
-     * would be caught here. */
+    /* The unspecified check is source-only: an unspecified (::) destination
+     * stays eligible (LANE_TCP). */
     n = build_v6_tcp_addrs(buf, normal_src, unspec, 4444, 8080);
     ASSERT_EQ_INT(mqvpn_hybrid_classify(buf, n, &pol, &k), MQVPN_LANE_TCP,
                   "v6 tcp unspecified DST (src-only asymmetry) -> tcp");
@@ -730,9 +808,8 @@ test_hybrid_config_sanitize(void)
     ASSERT_EQ_INT(mqvpn_hybrid_config_sanitize(&cfg, names, 8), 0,
                   "sanitize default resets nothing");
 
-    /* One bad scalar: ONLY that field resets — enabled, other fields, and
-     * the ACL lists stay exactly as configured (the whole point vs a
-     * whole-block default reset, which would fail-open on the deny list). */
+    /* One bad scalar resets only that field; the ACL lists stay as configured
+     * (a whole-block reset would fail open on the deny list). */
     mqvpn_hybrid_config_default(&cfg);
     cfg.enabled = 1;
     cfg.tcp_idle_timeout_sec = 60;
@@ -784,6 +861,7 @@ main(void)
     test_classify_udp_always_dgram();
     test_classify_v4_tcp_gates();
     test_classify_tunnel_subnet_tcp_raw();
+    test_classify_dialed_server_tcp_raw();
     test_tunnel_subnet_learn();
     test_tunnel_prefix6_effective();
     test_tunnel_subnet_learn_v6();

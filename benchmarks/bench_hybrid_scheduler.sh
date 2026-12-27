@@ -2,62 +2,37 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 mp0rta and mqvpn contributors
 #
-# bench_hybrid_scheduler.sh — Hybrid TCP-lane on/off × scheduler benchmark.
+# bench_hybrid_scheduler.sh — Hybrid TCP lane on/off × scheduler benchmark.
 #
-# Measures mqvpn v0.9.0 hybrid mode (TCP STREAM lane: client-side lwIP
-# termination ↔ server-side egress relay) against the plain CONNECT-IP tunnel
-# (raw IP over DATAGRAM), for the MinRTT and WLB multipath schedulers, over a
-# symmetric 2-path link, sweeping the iperf3 parallel-stream count P.
+# Compares hybrid mode (TCP on the STREAM lane) with the plain CONNECT-IP
+# tunnel (raw IP over DATAGRAM) for MinRTT and WLB over 2 paths, sweeping the
+# iperf3 stream count P. The "single" arm (path A only, no hybrid) is the
+# baseline for what bonding adds.
 #
-# Topology (built on benchmarks/bench_env_setup.sh — the same env the hybrid
-# e2e test test_e2e_hybrid_h2.sh uses, so the STREAM lane actually engages):
-#   - iperf3 target is 10.222.0.1, a /32 loopback alias in the SERVER netns.
-#     It is OUTSIDE the tunnel subnet (10.0.0.0/24), outside every client
-#     on-link path subnet, and is not the VPN transport address — the four
-#     conditions the classifier + egress ACL require for a TCP flow to be
-#     laned to STREAM (see classifier.c: tunnel-subnet destinations stay RAW).
-#     The client's full-tunnel default route (installed by mqvpn) sends it
-#     through the TUN either way.
-#   - hybrid ON:  [Hybrid] Enabled=true, Tcp=stream, EgressAllow=10.222.0.0/24
-#     → client terminates TCP, relays over STREAM; server connect()s to
-#       10.222.0.1. EgressAllow punches 10.222.0.1 through the default RFC1918
-#       deny.
-#   - hybrid OFF: no --config → TCP tunneled as raw IP (DATAGRAM). Same target,
-#     reached via the server's ip_forward to its own lo. Only the lane differs
-#     between the two arms — a clean A/B.
+# Target 10.222.0.1 is a /32 loopback alias in the server netns, outside the
+# tunnel subnet and every client on-link subnet (same addressing as
+# test_e2e_hybrid_h2.sh). An in-subnet target would stay RAW and silently
+# benchmark the tunnel under a "hybrid on" label.
+#   - on:  [Hybrid] Tcp=stream, EgressAllow=10.222.0.0/24 (punches through the
+#          default RFC1918 deny); the server connect()s to the target.
+#   - off: no --config; TCP rides the tunnel as raw IP to the same target.
 #
-# Per cell we verify, not assume (both via the server control API, on demand —
-# NOT the client [STATUS] log, whose lanes line only ticks every 30s
-# (STATUS_INTERVAL_SEC) and so never fires within a short bench run):
-#   - STREAM lane engaged (hybrid ON): get_stats `tcp_flows_total` > 0 (the
-#     server opened ≥1 egress TCP flow; cumulative, survives flow close),
-#     else status=NO_LANE.
-#   - both paths carried load: get_status per-path bytes_tx+bytes_rx; the
-#     lighter path <5% of the total → status=1PATH.
-# Only VPN_FAIL / ZERO_BW / NO_LANE reps are excluded from the mean; 1PATH and
-# NO_PATHDATA carry a valid throughput and are counted but flagged (minrtt
-# legitimately single-paths a single flow at low P — that is a finding, not a
-# failure).
+# Each rep is checked through the server control API (the client's [STATUS]
+# line ticks every 30 s, too rarely for a 15 s run):
+#   - NO_LANE: hybrid on but get_stats tcp_flows_total == 0.
+#   - 1PATH: the lighter path carried < 5% of the bytes.
+#   - NOT_SINGLE: the single arm did not have exactly one path.
+# VPN_FAIL / ZERO_BW / NO_LANE / NOT_SINGLE reps are left out of the mean;
+# 1PATH and NO_PATHDATA count but are flagged (MinRTT may legitimately use
+# one path at low P).
 #
 # Output: bench_results/hybrid_mode/hybrid_mode_<epoch>.csv + stdout summary.
 #
 # Usage: sudo [MQVPN=/path/to/mqvpn] ./bench_hybrid_scheduler.sh
 # Env:   REPEAT=3 PVALUES="1 2 4 8 16" SCHEDULERS="minrtt wlb"
 #        NETEM="delay 25ms rate 100mbit limit 2000" DURATION=15 CTRL_PORT=9097
-#
-# ── Design notes (empirically validated) ────────────────────────────────────
-# Two earlier attempts failed the "did the lane actually engage" check; both
-# are load-bearing to avoid re-introducing:
-#   1. The out-of-tunnel target (Topology above) is mandatory: an in-subnet
-#      target would silently benchmark RAW under a "hybrid on" label.
-#   2. Lane engagement MUST be read from the server control API
-#      (tcp_flows_total), NOT the client [STATUS] log: that log's lanes line
-#      only ticks every STATUS_INTERVAL_SEC=30, so a <30s bench run emits none
-#      and the grep reads a false 0. get_stats is on-demand and cumulative.
-# Verified by smoke: hybrid off ⇒ flows=0, RAW, both paths; hybrid on ⇒
-# flows>0, both paths ~equal (STREAM lane striping). The margin varies with P
-# (smoke: ~+13% at P=4) because the RAW baseline's single-flow reorder penalty
-# grows as fewer flows spread the load — see the gain% caveat in the summary.
+#        NETEM_HI=<netem of path B; default: the same as NETEM>
+#        CLIENT_LOG=<prefix to keep client logs>
 set -u
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/bench_env_setup.sh"
@@ -65,18 +40,14 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/bench_env_setup.sh"
 REPEAT="${REPEAT:-3}"
 PVALUES="${PVALUES:-1 2 4 8 16}"
 SCHEDULERS="${SCHEDULERS:-minrtt wlb}"
-# limit 2000 ≈ 5×BDP (BDP at 100mbit/50ms ≈ 420 pkts): deep enough not to
-# tail-drop the aggregate in steady state, shallow enough to avoid the
-# bufferbloat that would make the two arms' CC fill it differently. Paired
-# with iperf's -O warmup below.
+# limit 2000 ≈ 5×BDP (≈ 420 pkts at 100mbit/50ms): no steady-state tail drop,
+# but not so deep that the two arms' CC fill it differently.
 NETEM="${NETEM:-delay 25ms rate 100mbit limit 2000}"
 DURATION="${DURATION:-15}"
 CTRL_PORT="${CTRL_PORT:-9097}"
 TARGET="10.222.0.1"
 
 if [ "$(id -u)" -ne 0 ]; then echo "error: needs root (netns/tc). sudo." >&2; exit 1; fi
-# bench_check_test_deps validates MQVPN + realpaths it, and checks each tool
-# (incl. that nc is the OpenBSD build the control-API protocol needs).
 bench_check_test_deps iperf3 python3 nc jq openssl tc || exit 1
 
 RESULTS_DIR="${RESULTS_DIR:-${BENCH_DIR}/../bench_results/hybrid_mode}"
@@ -110,9 +81,7 @@ run_iperf_p() {
     ip netns exec "$NS_SERVER" iperf3 -s -B "$target" -1 &>/dev/null &
     ipid=$!
     sleep 1
-    # -O 3: omit the first 3s so the reported average is steady-state, not the
-    # CC ramp — the two arms (inner-TCP CUBIC vs split-TCP/QUIC-CC) ramp
-    # differently, and without this the transient would leak into gain%.
+    # -O 3: skip the CC ramp, which differs between the two arms.
     ip netns exec "$NS_CLIENT" timeout $((duration + 20)) \
         iperf3 -c "$target" -t "$duration" -O 3 -P "$P" ${IPERF_EXTRA:-} --json >"$json" 2>/dev/null || true
     kill "$ipid" 2>/dev/null || true; wait "$ipid" 2>/dev/null || true
@@ -125,15 +94,22 @@ except Exception: print('0.0')"
     rm -f "$json"
 }
 
-# server_tcp_flows_total <ctrl_port> — cumulative count of egress TCP flows the
-# server opened (get_stats). >0 proves the STREAM lane carried TCP; on demand,
-# survives flow close. (pkts_lane_tcp is a CLIENT-side classify counter — always
-# 0 in the server's stats — so it is deliberately not used as the gate.)
-# Must be queried while the server is still alive.
+# server_tcp_flows_total <ctrl_port> — egress TCP flows the server opened
+# (cumulative). >0 proves the STREAM lane carried TCP. pkts_lane_tcp is
+# client-side only (always 0 on the server). Query while the server is alive.
 server_tcp_flows_total() {
     bench_query_control "$1" get_stats | python3 -c "
 import sys, json
 try: print(json.load(sys.stdin).get('tcp_flows_total',0))
+except Exception: print(0)"
+}
+
+# server_path_count <ctrl_port> — number of paths the server sees for the
+# client ("0" if unavailable). Query while server alive.
+server_path_count() {
+    bench_query_control "$1" get_status | python3 -c "
+import sys, json
+try: print(len(json.load(sys.stdin)['clients'][0]['paths']))
 except Exception: print(0)"
 }
 
@@ -158,42 +134,50 @@ _stats() {
 
 # ── one cell (all reps) ─────────────────────────────────────────────────────
 
-# run_cell <scheduler> <hybrid:on|off> <P>
+# run_cell <scheduler> <hybrid:single|off|on> <P>
 run_cell() {
     local sched="$1" hybrid="$2" P="$3"
     local key="${sched}_${hybrid}_P${P}"
     BENCH_SCHEDULER="$sched"
     local cfg=""; [ "$hybrid" = "on" ] && cfg="--config $INI_ON"
+    local paths="--path $(bench_path_veth_client 0)"
+    if [ "$hybrid" != "single" ]; then paths="$paths --path $(bench_path_veth_client 1)"; fi
 
     local rep
     for rep in $(seq 1 "$REPEAT"); do
         printf "    %-6s hybrid=%-3s P=%-2s rep %d/%d ... " \
             "$sched" "$hybrid" "$P" "$rep" "$REPEAT"
 
-        # Server log kept for failure autopsy; client log is unneeded (the lane
-        # signal comes from the server API, not the client's 30s [STATUS] line).
+        # Server log for the failure tail; client log only when CLIENT_LOG is set.
         local slog; slog="$(mktemp)"
         if ! bench_start_vpn_server "--control-port $CTRL_PORT $cfg" "$slog" >/dev/null 2>&1 \
-           || ! bench_start_vpn_client "--path $(bench_path_veth_client 0) --path $(bench_path_veth_client 1) $cfg" "${CLIENT_LOG:+${CLIENT_LOG}.${key}.rep${rep}}" >/dev/null 2>&1 \
+           || ! bench_start_vpn_client "$paths $cfg" "${CLIENT_LOG:+${CLIENT_LOG}.${key}.rep${rep}}" >/dev/null 2>&1 \
            || ! bench_wait_tunnel 25 >/dev/null 2>&1; then
             echo "VPN_FAIL"; { echo "      ── server log tail ──"; tail -5 "$slog"; } >&2
             echo "${sched},${hybrid},${P},${rep},,,,,VPN_FAIL" >>"$CSV"
             bench_stop_vpn >/dev/null 2>&1; rm -f "$slog"; continue
         fi
-        bench_wait_for_n_paths 2 20 "$CTRL_PORT" >/dev/null 2>&1 || true
+        if [ "$hybrid" != "single" ]; then
+            bench_wait_for_n_paths 2 20 "$CTRL_PORT" >/dev/null 2>&1 || true
+        fi
 
         local bw; bw="$(run_iperf_p "$TARGET" "$DURATION" "$P")"
         # Query server counters while it is still alive.
         local flows_total; flows_total="$(server_tcp_flows_total "$CTRL_PORT")"
-        local plo phi; read -r plo phi <<<"$(perpath_bytes "$CTRL_PORT")"
+        local plo="" phi="" npaths=""
+        if [ "$hybrid" = "single" ]; then
+            npaths="$(server_path_count "$CTRL_PORT")"
+        else
+            read -r plo phi <<<"$(perpath_bytes "$CTRL_PORT")"
+        fi
         bench_stop_vpn >/dev/null 2>&1; rm -f "$slog"
 
-        # Status precedence: ZERO_BW > NO_LANE > NO_PATHDATA > 1PATH > OK.
-        # NO_LANE (hybrid on but the server opened no egress TCP flow) means the
-        # "on" run actually rode RAW → excluded from the mean.
+        # Status precedence: ZERO_BW > NOT_SINGLE > NO_LANE > NO_PATHDATA > 1PATH > OK.
         local status="OK"
         if ! awk -v b="$bw" 'BEGIN{exit !(b+0>0)}'; then
             status="ZERO_BW"
+        elif [ "$hybrid" = "single" ]; then
+            if [ "$npaths" != "1" ]; then status="NOT_SINGLE"; fi
         elif [ "$hybrid" = "on" ] && [ "${flows_total:-0}" = "0" ]; then
             status="NO_LANE"
         elif [ -z "${plo:-}" ] || [ -z "${phi:-}" ]; then
@@ -236,7 +220,7 @@ ip netns exec "$NS_SERVER" ip addr add "${TARGET}/32" dev lo
 bench_apply_netem "$NETEM" "${NETEM_HI:-$NETEM}" || { echo "FATAL: tc netem apply failed" >&2; exit 1; }
 
 for sched in $SCHEDULERS; do
-    for hybrid in off on; do
+    for hybrid in single off on; do
         echo ""
         echo "━━━ scheduler=${sched}  hybrid=${hybrid} ━━━"
         for P in $PVALUES; do
@@ -252,25 +236,27 @@ echo "================================================================"
 echo "  Results — receiver throughput (Mbps), mean of valid reps"
 echo "================================================================"
 echo ""
-printf "  %-6s │ %-2s │ %-22s │ %-22s │ %-5s │ %s\n" \
-    "sched" "P" "hyb=off  mean(min-max) n" "hyb=on   mean(min-max) n" "gain" "sp o/n"
-echo "  ───────┼────┼────────────────────────┼────────────────────────┼───────┼──────"
+printf "  %-6s │ %-2s │ %-22s │ %-22s │ %-22s │ %-5s │ %s\n" \
+    "sched" "P" "single   mean(min-max) n" "hyb=off  mean(min-max) n" "hyb=on   mean(min-max) n" "gain" "sp o/n"
+printf '  %s\n' "$(printf '─%.0s' $(seq 1 104))"
 for sched in $SCHEDULERS; do
     for P in $PVALUES; do
+        read -r sm sl sh sn <<<"$(_stats "${R_BW[${sched}_single_P${P}]:-}")"
         read -r om onl oh no <<<"$(_stats "${R_BW[${sched}_off_P${P}]:-}")"
         read -r nm onn nh nn <<<"$(_stats "${R_BW[${sched}_on_P${P}]:-}")"
         gain="-"
         if [[ "$om" =~ ^[0-9] ]] && [[ "$nm" =~ ^[0-9] ]]; then
             gain=$(awk "BEGIN{ if($om>0) printf \"%+.0f%%\", ($nm/$om-1)*100; else print \"-\" }")
         fi
-        printf "  %-6s │ %-2s │ %6s (%5s-%5s) %d │ %6s (%5s-%5s) %d │ %-5s │ %d/%d\n" \
-            "$sched" "$P" "$om" "$onl" "$oh" "$no" "$nm" "$onn" "$nh" "$nn" "$gain" \
+        printf "  %-6s │ %-2s │ %6s (%5s-%5s) %d │ %6s (%5s-%5s) %d │ %6s (%5s-%5s) %d │ %-5s │ %d/%d\n" \
+            "$sched" "$P" "$sm" "$sl" "$sh" "$sn" "$om" "$onl" "$oh" "$no" "$nm" "$onn" "$nh" "$nn" "$gain" \
             "${R_SP[${sched}_off_P${P}]:-0}" "${R_SP[${sched}_on_P${P}]:-0}"
     done
-    echo "  ───────┼────┼────────────────────────┼────────────────────────┼───────┼──────"
+    printf '  %s\n' "$(printf '─%.0s' $(seq 1 104))"
 done
 echo ""
-echo "  n = valid reps of ${REPEAT} (VPN_FAIL / ZERO_BW / NO_LANE excluded; see CSV)."
+echo "  single = path A alone, no hybrid: what one link gives."
+echo "  n = valid reps of ${REPEAT} (VPN_FAIL / ZERO_BW / NO_LANE / NOT_SINGLE excluded; see CSV)."
 echo "  sp o/n = reps that used a single path (off/on), counted not excluded —"
 echo "     expected for minrtt at low P: a single flow does not stripe across paths."
 echo "  gain% is the intended hybrid A/B, NOT pure lane efficiency: the RAW (off)"
