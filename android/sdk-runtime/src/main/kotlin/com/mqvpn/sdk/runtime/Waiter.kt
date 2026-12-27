@@ -6,19 +6,18 @@ package com.mqvpn.sdk.runtime
 /**
  * What the engine thread blocks on between ticks.
  *
- * Production: [NativeReactorWaiter] — the native reactor's poll() over the
- * path fds plus its eventfd, which also drains every readable path into the
- * client on the calling thread. Tests substitute a park-based one.
+ * Production: [NativeReactorWaiter] (the native reactor's poll(), which also
+ * drains the paths and the TUN on the calling thread). Tests use a park-based
+ * one.
  *
  * Threads: [await], [takeBadFd] and [close] run on the engine thread only;
  * [wake] may be called from any thread and must be a no-op after [close].
  */
 interface Waiter {
     /**
-     * Block up to [timeoutMs] for I/O or a wake. Path receive happens here,
-     * on this thread, into [client] (0 while no session exists — legal only
-     * while no path is attached). Returns the number of drains (>= 0) or -1
-     * on a wait error the caller logs and otherwise ignores.
+     * Block up to [timeoutMs] for I/O or a wake, receiving paths and the TUN
+     * into [client] (0 only while no path is attached). Returns the number of
+     * drains (>= 0), or -1 on a wait error the caller logs and ignores.
      */
     fun await(client: Long, timeoutMs: Int): Int
 

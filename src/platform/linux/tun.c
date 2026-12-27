@@ -200,6 +200,19 @@ tun_write_proc(const char *path, const char *value)
     return (n > 0) ? 0 : -1;
 }
 
+/* In a container /proc/sys is read-only; the setting may already be on
+ * through `docker run --sysctl net.ipv4.conf.all.accept_local=1`. */
+static int
+tun_accept_local_all(void)
+{
+    char c = 0;
+    int fd = open("/proc/sys/net/ipv4/conf/all/accept_local", O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, &c, 1);
+    close(fd);
+    return n == 1 && c == '1';
+}
+
 int
 mqvpn_tun_set_addr(mqvpn_tun_t *tun, const char *addr, const char *peer_addr,
                    int prefix_len)
@@ -263,7 +276,7 @@ mqvpn_tun_set_addr(mqvpn_tun_t *tun, const char *addr, const char *peer_addr,
      * unless accept_local is set, so without it they never reach the sender. */
     char path[128];
     snprintf(path, sizeof(path), "/proc/sys/net/ipv4/conf/%s/accept_local", tun->name);
-    if (tun_write_proc(path, "1") < 0)
+    if (tun_write_proc(path, "1") < 0 && !tun_accept_local_all())
         LOG_WRN("TUN %s: cannot set accept_local, ICMP errors to forwarded traffic "
                 "will be dropped",
                 tun->name);
@@ -344,16 +357,9 @@ tun_ifindex(const char *ifname)
 }
 
 /*
- * Send RTM_NEWADDR via netlink to add an IPv6 address to an interface.
- *
- * TUN devices (ARPHRD_NONE) do not get an inet6_dev at NETDEV_REGISTER time,
- * so the legacy ioctl(SIOCSIFADDR) for AF_INET6 silently fails.  Netlink
- * RTM_NEWADDR triggers inet6_dev creation via __inet6_bind() → ipv6_add_addr()
- * in the kernel, which is what `ip addr add` uses internally.
- *
- * On network namespaces where disable_ipv6=1, the first RTM_NEWADDR may fail
- * with EACCES but still causes inet6_dev + procfs creation as a side effect.
- * We then disable ipv6 via procfs and retry.
+ * Add an IPv6 address with RTM_NEWADDR, as `ip addr add` does. A TUN
+ * (ARPHRD_NONE) has no inet6_dev at registration, so ioctl(SIOCSIFADDR)
+ * silently fails; RTM_NEWADDR creates it.
  */
 static int
 tun_netlink_add_addr6(unsigned int ifindex, const struct in6_addr *addr, int prefix_len)
@@ -457,13 +463,10 @@ mqvpn_tun_set_addr6(mqvpn_tun_t *tun, const char *addr6_str, int prefix_len)
     }
 
     /*
-     * First, try to enable IPv6 globally and on this interface via procfs.
-     * These writes may fail if the procfs entries don't exist yet — that's OK,
-     * the netlink call below will create inet6_dev as a side effect.
+     * Enable IPv6 on this interface only: conf/all and conf/default would
+     * turn it on for the uplinks too, and nothing would turn it off again.
+     * The entry may not exist yet; the netlink call below creates it.
      */
-    tun_write_proc("/proc/sys/net/ipv6/conf/all/disable_ipv6", "0");
-    tun_write_proc("/proc/sys/net/ipv6/conf/default/disable_ipv6", "0");
-
     char path[128];
     snprintf(path, sizeof(path), "/proc/sys/net/ipv6/conf/%s/disable_ipv6", tun->name);
     tun_write_proc(path, "0");
@@ -473,15 +476,13 @@ mqvpn_tun_set_addr6(mqvpn_tun_t *tun, const char *addr6_str, int prefix_len)
     if (rc == 0) goto done;
 
     /*
-     * The first attempt may fail with EACCES if disable_ipv6 was 1,
-     * but it has a crucial side effect: the kernel's inet6_addr_add() calls
-     * ipv6_find_idev() which creates the inet6_dev structure and procfs
-     * entries for the interface.  Now the procfs write should work.
+     * With disable_ipv6=1 the first attempt fails with EACCES but creates
+     * the inet6_dev and its procfs entries, so the write now works.
      */
     if (errno == EACCES) {
         LOG_DBG("RTM_NEWADDR got EACCES, retrying after enabling IPv6");
 
-        /* The procfs entry should exist now — try again */
+        /* the entry exists now */
         if (tun_write_proc(path, "0") < 0) {
             LOG_ERR("failed to enable IPv6 on %s via procfs", tun->name);
             return -1;

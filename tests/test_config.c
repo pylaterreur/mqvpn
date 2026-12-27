@@ -10,6 +10,8 @@
 #include "config.h"
 #include "libmqvpn.h" /* MQVPN_RECV_RATE_LIMIT_MAX */
 #include "mqvpn_sched_names.h"
+#include "user_spec.h"
+#include "utf8_trunc.h"
 #include "log.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -258,6 +260,93 @@ test_parse_cc_json(void)
     ASSERT_EQ_STR(cfg.cc, "cubic", "cc cubic from JSON");
 }
 
+/* [Multipath] Bbr2FastConvergence / Bbr2RttvarCompensation: default true (the
+ * flags mqvpn has always set), each switchable to false on its own, JSON flat
+ * at top level like the other [Multipath] keys. Only true/false are accepted;
+ * any other value fails the load and leaves the flag at its default. */
+static void
+test_parse_bbr2_flags(void)
+{
+    mqvpn_file_config_t cfg;
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(cfg.bbr2_fast_convergence, 1, "Bbr2FastConvergence defaults true");
+    ASSERT_EQ_INT(cfg.bbr2_rttvar_compensation, 1,
+                  "Bbr2RttvarCompensation defaults true");
+
+    /* A file that never names the keys keeps them true. */
+    char *p = write_tmp("[Multipath]\nCC = bbr2\n");
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(mqvpn_config_load(&cfg, p), 0, "bbr2 flags absent load ok");
+    unlink(p);
+    ASSERT_EQ_INT(cfg.bbr2_fast_convergence, 1, "Bbr2FastConvergence absent stays true");
+    ASSERT_EQ_INT(cfg.bbr2_rttvar_compensation, 1,
+                  "Bbr2RttvarCompensation absent stays true");
+
+    /* Each key is independent: false on one leaves the other untouched. */
+    p = write_tmp("[Multipath]\nBbr2FastConvergence = false\n");
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(mqvpn_config_load(&cfg, p), 0, "Bbr2FastConvergence false load ok");
+    unlink(p);
+    ASSERT_EQ_INT(cfg.bbr2_fast_convergence, 0, "ini Bbr2FastConvergence=false");
+    ASSERT_EQ_INT(cfg.bbr2_rttvar_compensation, 1, "rttvar untouched by fastconv");
+
+    p = write_tmp("[Multipath]\nBbr2RttvarCompensation = false\n");
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(mqvpn_config_load(&cfg, p), 0, "Bbr2RttvarCompensation false load ok");
+    unlink(p);
+    ASSERT_EQ_INT(cfg.bbr2_rttvar_compensation, 0, "ini Bbr2RttvarCompensation=false");
+    ASSERT_EQ_INT(cfg.bbr2_fast_convergence, 1, "fastconv untouched by rttvar");
+
+    p = write_tmp(
+        "[Multipath]\nBbr2FastConvergence = true\nBbr2RttvarCompensation = true\n");
+    mqvpn_config_defaults(&cfg);
+    cfg.bbr2_fast_convergence = 0;
+    cfg.bbr2_rttvar_compensation = 0;
+    ASSERT_EQ_INT(mqvpn_config_load(&cfg, p), 0, "bbr2 flags true load ok");
+    unlink(p);
+    ASSERT_EQ_INT(cfg.bbr2_fast_convergence, 1, "ini Bbr2FastConvergence=true");
+    ASSERT_EQ_INT(cfg.bbr2_rttvar_compensation, 1, "ini Bbr2RttvarCompensation=true");
+
+    /* Any other value is a load error, and the flag keeps its default. */
+    const char *keys[] = {"Bbr2FastConvergence", "Bbr2RttvarCompensation"};
+    const char *rejected[] = {"on", "off", "yes", "no", "1", "0", "auto", ""};
+    for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+        for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); i++) {
+            char ini[96];
+            snprintf(ini, sizeof(ini), "[Multipath]\n%s = %s\n", keys[k], rejected[i]);
+            p = write_tmp(ini);
+            mqvpn_config_defaults(&cfg);
+            ASSERT_EQ_INT(mqvpn_config_load(&cfg, p), -1, ini);
+            unlink(p);
+            ASSERT_EQ_INT(cfg.bbr2_fast_convergence, 1, ini);
+            ASSERT_EQ_INT(cfg.bbr2_rttvar_compensation, 1, ini);
+        }
+    }
+
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(&cfg,
+                                                 "{\"bbr2_fast_convergence\": false,"
+                                                 " \"bbr2_rttvar_compensation\": true}"),
+                  0, "bbr2 flags json load ok");
+    ASSERT_EQ_INT(cfg.bbr2_fast_convergence, 0, "json bbr2_fast_convergence=false");
+    ASSERT_EQ_INT(cfg.bbr2_rttvar_compensation, 1, "json bbr2_rttvar_compensation=true");
+
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(
+        mqvpn_config_load_json_filecfg(&cfg, "{\"bbr2_rttvar_compensation\": false}"), 0,
+        "bbr2 rttvar json load ok");
+    ASSERT_EQ_INT(cfg.bbr2_rttvar_compensation, 0, "json bbr2_rttvar_compensation=false");
+    ASSERT_EQ_INT(cfg.bbr2_fast_convergence, 1, "json fastconv absent stays true");
+
+    /* JSON takes booleans only. */
+    const char *bad_json[] = {"{\"bbr2_fast_convergence\": \"false\"}",
+                              "{\"bbr2_rttvar_compensation\": 0}"};
+    for (size_t i = 0; i < sizeof(bad_json) / sizeof(bad_json[0]); i++) {
+        mqvpn_config_defaults(&cfg);
+        ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(&cfg, bad_json[i]), -1, bad_json[i]);
+    }
+}
+
 static void
 test_parse_init_max_path_id_bounds(void)
 {
@@ -368,6 +457,52 @@ test_path_accumulation(void)
     ASSERT_EQ_STR(cfg.paths[1], "wlan0", "path[1]");
     ASSERT_EQ_STR(cfg.paths[2], "usb0", "path[2]");
     ASSERT_EQ_STR(cfg.paths[3], "lte0", "path[3]");
+}
+
+static void
+test_backup_path_ini(void)
+{
+    const char *ini = "[Multipath]\n"
+                      "Scheduler = failover\n"
+                      "Path = eth0\n"
+                      "BackupPath = wwan0\n"
+                      "Path = eth1\n";
+
+    char *path = write_tmp(ini);
+    mqvpn_file_config_t cfg;
+    mqvpn_config_defaults(&cfg);
+    int rc = mqvpn_config_load(&cfg, path);
+    unlink(path);
+
+    ASSERT_EQ_INT(rc, 0, "backup path parse ok");
+    ASSERT_EQ_STR(cfg.scheduler, "failover", "scheduler failover");
+    ASSERT_EQ_INT(cfg.n_paths, 3, "3 paths");
+    ASSERT_EQ_STR(cfg.paths[1], "wwan0", "path[1]");
+    ASSERT_EQ_INT(cfg.path_backup[0], 0, "path[0] not backup");
+    ASSERT_EQ_INT(cfg.path_backup[1], 1, "path[1] backup");
+    ASSERT_EQ_INT(cfg.path_backup[2], 0, "path[2] not backup");
+}
+
+static void
+test_backup_paths_json(void)
+{
+    mqvpn_file_config_t cfg;
+    mqvpn_config_defaults(&cfg);
+    int rc = mqvpn_config_load_json_filecfg(
+        &cfg, "{\"paths\":[\"eth0\"],\"backup_paths\":[\"wwan0\",\"wwan1\"]}");
+    ASSERT_EQ_INT(rc, 0, "backup_paths json parse ok");
+    ASSERT_EQ_INT(cfg.n_paths, 3, "3 paths");
+    ASSERT_EQ_STR(cfg.paths[0], "eth0", "path[0]");
+    ASSERT_EQ_STR(cfg.paths[2], "wwan1", "path[2]");
+    ASSERT_EQ_INT(cfg.path_backup[0], 0, "path[0] not backup");
+    ASSERT_EQ_INT(cfg.path_backup[1], 1, "path[1] backup");
+    ASSERT_EQ_INT(cfg.path_backup[2], 1, "path[2] backup");
+
+    mqvpn_config_defaults(&cfg);
+    rc = mqvpn_config_load_json_filecfg(&cfg, "{\"backup_paths\":[\"wwan0\"]}");
+    ASSERT_EQ_INT(rc, 0, "backup_paths alone parse ok");
+    ASSERT_EQ_INT(cfg.n_paths, 1, "1 path");
+    ASSERT_EQ_INT(cfg.path_backup[0], 1, "path[0] backup");
 }
 
 static void
@@ -716,6 +851,19 @@ test_max_clients_edge_cases(void)
     mqvpn_config_load(&cfg, path);
     unlink(path);
     ASSERT_EQ_INT(cfg.max_clients, 128, "MaxClients=128 → 128");
+
+    /* The address pool holds at most 254: 254 is kept, 255 falls back to 64 */
+    path = write_tmp("[Auth]\nMaxClients = 254\n");
+    mqvpn_config_defaults(&cfg);
+    mqvpn_config_load(&cfg, path);
+    unlink(path);
+    ASSERT_EQ_INT(cfg.max_clients, 254, "MaxClients=254 → 254");
+
+    path = write_tmp("[Auth]\nMaxClients = 255\n");
+    mqvpn_config_defaults(&cfg);
+    mqvpn_config_load(&cfg, path);
+    unlink(path);
+    ASSERT_EQ_INT(cfg.max_clients, 64, "MaxClients=255 → default 64");
 }
 
 static void
@@ -854,6 +1002,56 @@ test_dns_empty_entries(void)
     ASSERT_EQ_INT(cfg.n_dns, 2, "empty DNS entries skipped");
     ASSERT_EQ_STR(cfg.dns_servers[0], "1.1.1.1", "dns[0] after empty");
     ASSERT_EQ_STR(cfg.dns_servers[1], "8.8.8.8", "dns[1] after empty");
+}
+
+/* The loaders keep DNS entries as written: a client checks them at startup
+ * (mqvpn_config_dns_server_ok), and a server never reads them. */
+static void
+test_dns_loads_as_written(void)
+{
+    char *path = write_tmp("[Interface]\nListen = 0.0.0.0:443\nDNS = dns.example\n"
+                           "[Auth]\nKey = k\n");
+    mqvpn_file_config_t cfg;
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(mqvpn_config_load(&cfg, path), 0, "server ini with a host name in DNS");
+    unlink(path);
+    ASSERT_EQ_INT(cfg.n_dns, 1, "ini dns count");
+    ASSERT_EQ_STR(cfg.dns_servers[0], "dns.example", "ini dns kept");
+
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(
+                      &cfg, "{\"listen\":\"0.0.0.0:443\",\"dns\":[\"dns.example\"]}"),
+                  0, "server json with a host name in dns");
+    ASSERT_EQ_STR(cfg.dns_servers[0], "dns.example", "json dns kept");
+}
+
+/* DNS servers reach root commands and files: only IP addresses pass. */
+static void
+test_dns_server_ok(void)
+{
+    static const char *const good[] = {"1.1.1.1", "2606:4700::1111", "::1"};
+    for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++)
+        ASSERT_TRUE(mqvpn_config_dns_server_ok(good[i]), good[i]);
+    static const char *const bad[] = {
+        "dns.example",
+        "1.1.1.1 8.8.8.8",
+        "-x",
+        "fe80::1%eth0",
+        "1.1.1.1\nnameserver 6.6.6.6",
+        "",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        ASSERT_TRUE(!mqvpn_config_dns_server_ok(bad[i]), bad[i]);
+}
+
+/* Windows passes the TUN name to netsh inside double quotes. */
+static void
+test_win_tun_name_ok(void)
+{
+    ASSERT_TRUE(mqvpn_config_win_tun_name_ok("mqvpn0"), "plain tun name");
+    ASSERT_TRUE(mqvpn_config_win_tun_name_ok("My VPN 1"), "tun name with spaces");
+    ASSERT_TRUE(!mqvpn_config_win_tun_name_ok("a\" static 6.6.6.6 primary"),
+                "tun name with a quote");
 }
 
 static void
@@ -1246,9 +1444,114 @@ test_auth_users_ini(void)
 
     ASSERT_EQ_INT(rc, 0, "auth users ini parse ok");
     ASSERT_EQ_INT(cfg.n_users, 2, "2 users parsed");
-    ASSERT_EQ_STR(cfg.user_names[0], "alice", "user[0] name");
-    ASSERT_EQ_STR(cfg.user_keys[0], "alice-key-v2", "user[0] updated key");
-    ASSERT_EQ_STR(cfg.user_names[1], "bob", "user[1] name");
+    ASSERT_EQ_STR(cfg.users[0].name, "alice", "user[0] name");
+    ASSERT_EQ_STR(cfg.users[0].key, "alice-key-v2", "user[0] updated key");
+    ASSERT_EQ_STR(cfg.users[1].name, "bob", "user[1] name");
+}
+
+static void
+test_auth_users_key_update_keeps_ip(void)
+{
+    const char *ini = "[Auth]\n"
+                      "User = alice:k1:10.0.0.10\n"
+                      "User = alice:k2\n";
+    char *path = write_tmp(ini);
+    mqvpn_file_config_t cfg;
+    mqvpn_config_defaults(&cfg);
+    int rc = mqvpn_config_load(&cfg, path);
+    unlink(path);
+
+    ASSERT_EQ_INT(rc, 0, "key update parse ok");
+    ASSERT_EQ_INT(cfg.n_users, 1, "one user");
+    ASSERT_EQ_STR(cfg.users[0].key, "k2", "key updated");
+    ASSERT_EQ_STR(cfg.users[0].ip, "10.0.0.10", "ip kept on key-only update");
+}
+
+static void
+check_fixed_ip_users(const mqvpn_file_config_t *cfg, const char *what)
+{
+    static const char *names[] = {"alice", "bob", "carol", "dave"};
+    static const char *keys[] = {"ka", "kb", "kc", "kd"};
+    static const char *ips[] = {"10.0.0.10", "", "", "10.0.0.11"};
+    ASSERT_EQ_INT(cfg->n_users, 4, what);
+    for (int i = 0; i < 4 && i < cfg->n_users; i++) {
+        ASSERT_EQ_STR(cfg->users[i].name, names[i], what);
+        ASSERT_EQ_STR(cfg->users[i].key, keys[i], what);
+        ASSERT_EQ_STR(cfg->users[i].ip, ips[i], what);
+    }
+}
+
+static void
+test_auth_users_fixed_ip_ini(void)
+{
+    const char *ini = "[Auth]\n"
+                      "User = alice:ka:10.0.0.10\n"
+                      "User = bob:kb\n"
+                      "User = carol:kc\n"
+                      "User = dave:kd:10.0.0.11\n";
+    char *path = write_tmp(ini);
+    mqvpn_file_config_t cfg;
+    mqvpn_config_defaults(&cfg);
+    int rc = mqvpn_config_load(&cfg, path);
+    unlink(path);
+    ASSERT_EQ_INT(rc, 0, "fixed ip ini parse ok");
+    check_fixed_ip_users(&cfg, "fixed ip ini");
+}
+
+static void
+test_auth_users_fixed_ip_json(void)
+{
+    const char *json = "{\"users\":[{\"name\":\"alice\",\"key\":\"ka\","
+                       "\"ip\":\"10.0.0.10\"},\"bob:kb\",\"carol:kc\","
+                       "{\"name\":\"dave\",\"key\":\"kd\",\"ip\":\"10.0.0.11\"}]}";
+    mqvpn_file_config_t cfg;
+    mqvpn_config_defaults(&cfg);
+    int rc = mqvpn_config_load_json_filecfg(&cfg, json);
+    ASSERT_EQ_INT(rc, 0, "fixed ip json parse ok");
+    check_fixed_ip_users(&cfg, "fixed ip json");
+}
+
+static void
+test_auth_users_fixed_ip_json_invalid(void)
+{
+    mqvpn_file_config_t cfg;
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(
+        mqvpn_config_load_json_filecfg(&cfg, "{\"users\":[{\"name\":\"a\",\"key\":\"k\","
+                                             "\"ip\":\"10.0.0.300\"}]}"),
+        -1, "out-of-range ip rejected");
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(
+        mqvpn_config_load_json_filecfg(&cfg, "{\"users\":[{\"name\":\"a\",\"key\":\"k\","
+                                             "\"ip\":\"255.255.255.255junk\"}]}"),
+        -1, "ip with trailing junk rejected");
+}
+
+static void
+test_auth_users_long_name_ini(void)
+{
+    char p63[64];
+    memset(p63, 'P', 63);
+    p63[63] = '\0';
+    char ini[512];
+    snprintf(ini, sizeof(ini), "[Auth]\nUser = %s:k1:10.0.0.10\nUser = %sx:k2\n", p63,
+             p63);
+    char *path = write_tmp(ini);
+    mqvpn_file_config_t cfg;
+    mqvpn_config_defaults(&cfg);
+    int rc = mqvpn_config_load(&cfg, path);
+    unlink(path);
+    ASSERT_EQ_INT(rc, 0, "long name ini parse ok");
+    ASSERT_EQ_INT(cfg.n_users, 1, "64-byte name ignored");
+    ASSERT_EQ_STR(cfg.users[0].key, "k1", "first user key kept");
+    ASSERT_EQ_STR(cfg.users[0].ip, "10.0.0.10", "first user ip kept");
+
+    char json[512];
+    snprintf(json, sizeof(json), "{\"users\":[\"%s:k1:10.0.0.10\",\"%sx:k2\"]}", p63,
+             p63);
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(&cfg, json), -1,
+                  "64-byte name fails json load");
 }
 
 static void
@@ -1268,7 +1571,7 @@ test_auth_users_ini_invalid_ignored(void)
 
     ASSERT_EQ_INT(rc, 0, "invalid auth user ignored");
     ASSERT_EQ_INT(cfg.n_users, 1, "only valid user parsed");
-    ASSERT_EQ_STR(cfg.user_names[0], "alice", "valid user kept");
+    ASSERT_EQ_STR(cfg.users[0].name, "alice", "valid user kept");
 }
 
 static void
@@ -1287,7 +1590,7 @@ test_username_length(void)
     ASSERT_EQ_INT(mqvpn_config_load(&cfg, path), 0, "long INI usernames skipped");
     unlink(path);
     ASSERT_EQ_INT(cfg.n_users, 1, "only 63-byte username accepted");
-    ASSERT_EQ_STR(cfg.user_keys[0], "original", "long name cannot overwrite prefix");
+    ASSERT_EQ_STR(cfg.users[0].key, "original", "long name cannot overwrite prefix");
 
     const char *forms[] = {"{\"users\":[\"%s:original\",\"%sX:wrong\"]}",
                            "{\"users\":[{\"name\":\"%s\",\"key\":\"original\"},"
@@ -1298,7 +1601,7 @@ test_username_length(void)
         ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(&cfg, json), -1,
                       "long JSON username rejected");
         ASSERT_EQ_INT(cfg.n_users, 1, "JSON only applied valid prefix entry");
-        ASSERT_EQ_STR(cfg.user_keys[0], "original", "JSON prefix key retained");
+        ASSERT_EQ_STR(cfg.users[0].key, "original", "JSON prefix key retained");
     }
 }
 
@@ -1331,7 +1634,7 @@ test_json_config_load(void)
     ASSERT_EQ_STR(cfg.paths[1], "wlan0", "json path[1]");
     ASSERT_EQ_INT(cfg.n_dns, 2, "json dns");
     ASSERT_EQ_INT(cfg.n_users, 2, "json users");
-    ASSERT_EQ_STR(cfg.user_names[0], "alice", "json user[0]");
+    ASSERT_EQ_STR(cfg.users[0].name, "alice", "json user[0]");
 }
 
 static void
@@ -1415,7 +1718,7 @@ test_json_duplicate_users_last_wins(void)
 
     ASSERT_EQ_INT(rc, 0, "json duplicate users parse ok");
     ASSERT_EQ_INT(cfg.n_users, 1, "json duplicate users collapsed");
-    ASSERT_EQ_STR(cfg.user_keys[0], "new", "json duplicate user last wins");
+    ASSERT_EQ_STR(cfg.users[0].key, "new", "json duplicate user last wins");
 }
 
 static void
@@ -1460,10 +1763,10 @@ test_json_users_brace_in_string_value(void)
 
     ASSERT_EQ_INT(rc, 0, "json users brace-in-string parse ok");
     ASSERT_EQ_INT(cfg.n_users, 2, "json users brace-in-string count");
-    ASSERT_EQ_STR(cfg.user_names[0], "a}b", "json users brace-in-string name");
-    ASSERT_EQ_STR(cfg.user_keys[0], "k1", "json users brace-in-string key");
-    ASSERT_EQ_STR(cfg.user_names[1], "carol", "json users string-form name after object");
-    ASSERT_EQ_STR(cfg.user_keys[1], "c3", "json users string-form key after object");
+    ASSERT_EQ_STR(cfg.users[0].name, "a}b", "json users brace-in-string name");
+    ASSERT_EQ_STR(cfg.users[0].key, "k1", "json users brace-in-string key");
+    ASSERT_EQ_STR(cfg.users[1].name, "carol", "json users string-form name after object");
+    ASSERT_EQ_STR(cfg.users[1].key, "c3", "json users string-form key after object");
 }
 
 static void
@@ -1484,8 +1787,8 @@ test_json_users_escaped_quote_in_value(void)
 
     ASSERT_EQ_INT(rc, 0, "json users escaped-quote parse ok");
     ASSERT_EQ_INT(cfg.n_users, 1, "json users escaped-quote count");
-    ASSERT_EQ_STR(cfg.user_names[0], "dave", "json users escaped-quote name");
-    ASSERT_EQ_STR(cfg.user_keys[0], "k\"2", "json users escaped-quote key");
+    ASSERT_EQ_STR(cfg.users[0].name, "dave", "json users escaped-quote name");
+    ASSERT_EQ_STR(cfg.users[0].key, "k\"2", "json users escaped-quote key");
 }
 
 /* ================================================================
@@ -1604,7 +1907,8 @@ test_json_numeric_type_strict(void)
         ASSERT_EQ_INT(cfg.tun_mtu, 0, json);
     }
 
-    static const char *mc_bad[] = {"2147483648", "-2147483648", "4294967297", "\"abc\""};
+    static const char *mc_bad[] = {"2147483648", "-2147483648", "4294967297",
+                                   "\"abc\"",    "0",           "255"};
     for (size_t i = 0; i < sizeof(mc_bad) / sizeof(mc_bad[0]); i++) {
         snprintf(json, sizeof(json), "{\"max_clients\":%s}", mc_bad[i]);
         mqvpn_config_defaults(&cfg);
@@ -1625,10 +1929,10 @@ test_json_numeric_type_strict(void)
 static void
 test_json_string_decoding(void)
 {
-    char json[512];
-    char longname[301];
-    memset(longname, 't', 300);
-    longname[300] = '\0';
+    char longname[MQVPN_CONFIG_IFNAME_MAX + 100];
+    memset(longname, 't', sizeof(longname) - 1);
+    longname[sizeof(longname) - 1] = '\0';
+    char json[sizeof(longname) + 32];
     snprintf(json, sizeof(json), "{\"tun_name\":\"%s\"}", longname);
 
     mqvpn_file_config_t cfg;
@@ -1696,8 +2000,8 @@ test_json_users_shapes(void)
     ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(&cfg, "{\"users\":\"x\"}"), -1,
                   "non-array users");
     ASSERT_EQ_INT(cfg.n_users, 2, "non-array users: n_users kept");
-    ASSERT_EQ_STR(cfg.user_names[0], "alice", "non-array users: name[0] kept");
-    ASSERT_EQ_STR(cfg.user_names[1], "bob", "non-array users: name[1] kept");
+    ASSERT_EQ_STR(cfg.users[0].name, "alice", "non-array users: name[0] kept");
+    ASSERT_EQ_STR(cfg.users[1].name, "bob", "non-array users: name[1] kept");
 
     static const char *unterminated = "{\"users\":[\"zed:1\",";
     mqvpn_config_defaults(&cfg);
@@ -1705,8 +2009,8 @@ test_json_users_shapes(void)
     ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(&cfg, unterminated), -1,
                   "unterminated users");
     ASSERT_EQ_INT(cfg.n_users, 2, "unterminated users: n_users kept");
-    ASSERT_EQ_STR(cfg.user_names[0], "alice", "unterminated users: name[0] kept");
-    ASSERT_EQ_STR(cfg.user_names[1], "bob", "unterminated users: name[1] kept");
+    ASSERT_EQ_STR(cfg.users[0].name, "alice", "unterminated users: name[0] kept");
+    ASSERT_EQ_STR(cfg.users[1].name, "bob", "unterminated users: name[1] kept");
 
     char *path = write_tmp(unterminated);
     mqvpn_config_defaults(&cfg);
@@ -1714,8 +2018,8 @@ test_json_users_shapes(void)
     ASSERT_EQ_INT(mqvpn_config_load(&cfg, path), -1, "unterminated users via file");
     unlink(path);
     ASSERT_EQ_INT(cfg.n_users, 2, "unterminated users via file: n_users kept");
-    ASSERT_EQ_STR(cfg.user_names[0], "alice", "unterminated users via file: name[0]");
-    ASSERT_EQ_STR(cfg.user_names[1], "bob", "unterminated users via file: name[1]");
+    ASSERT_EQ_STR(cfg.users[0].name, "alice", "unterminated users via file: name[0]");
+    ASSERT_EQ_STR(cfg.users[1].name, "bob", "unterminated users via file: name[1]");
 }
 
 static void
@@ -1795,17 +2099,110 @@ test_json_reorder_rules_types(void)
 static void
 test_tun_name_max_length(void)
 {
-    char long_name[64];
-    memset(long_name, 'A', 63);
-    long_name[63] = '\0';
-    char ini[256];
+    char long_name[MQVPN_CONFIG_IFNAME_MAX + 64];
+    memset(long_name, 'A', sizeof(long_name) - 1);
+    long_name[sizeof(long_name) - 1] = '\0';
+    char ini[sizeof(long_name) + 64];
     snprintf(ini, sizeof(ini), "[Interface]\nTunName = %s\n", long_name);
     char *f = write_tmp(ini);
     mqvpn_file_config_t cfg;
     mqvpn_config_defaults(&cfg);
     ASSERT_EQ_INT(mqvpn_config_load(&cfg, f), 0, "load long TunName");
-    ASSERT_TRUE(strlen(cfg.tun_name) < 32, "TunName truncated to buffer size");
+    ASSERT_EQ_INT((int)strlen(cfg.tun_name), (int)sizeof(cfg.tun_name) - 1,
+                  "TunName truncated to buffer size");
     unlink(f);
+}
+
+/* 40 Japanese characters, 120 bytes: "イーサネット" six times, then "イーサネ" */
+#define JA6  "\xe3\x82\xa4\xe3\x83\xbc\xe3\x82\xb5\xe3\x83\x8d\xe3\x83\x83\xe3\x83\x88"
+#define JA40 JA6 JA6 JA6 JA6 JA6 JA6 "\xe3\x82\xa4\xe3\x83\xbc\xe3\x82\xb5\xe3\x83\x8d"
+
+static void
+test_long_utf8_names_survive(void)
+{
+    ASSERT_EQ_INT((int)strlen(JA40), 120, "JA40 is 120 bytes");
+
+    char *f =
+        write_tmp("[Interface]\nTunName = " JA40 "\n[Multipath]\nPath = " JA40 "\n");
+    mqvpn_file_config_t cfg;
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(mqvpn_config_load(&cfg, f), 0, "INI long UTF-8 names: rc");
+    unlink(f);
+    ASSERT_EQ_STR(cfg.tun_name, JA40, "INI TunName kept whole");
+    ASSERT_EQ_INT(cfg.n_paths, 1, "INI Path count");
+    ASSERT_EQ_STR(cfg.paths[0], JA40, "INI Path kept whole");
+
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(
+                      &cfg, "{\"tun_name\":\"" JA40 "\",\"paths\":[\"" JA40
+                            "\"],\"backup_paths\":[\"" JA40 "\"]}"),
+                  0, "JSON long UTF-8 names: rc");
+    ASSERT_EQ_STR(cfg.tun_name, JA40, "JSON tun_name kept whole");
+    ASSERT_EQ_INT(cfg.n_paths, 2, "JSON path count");
+    ASSERT_EQ_STR(cfg.paths[0], JA40, "JSON paths kept whole");
+    ASSERT_EQ_STR(cfg.paths[1], JA40, "JSON backup_paths kept whole");
+}
+
+/* Truncates src into an exact-size heap buffer (ASan flags any byte outside it
+ * or past src's NUL) and checks the result and the count returned. */
+static void
+check_utf8_trunc(const char *src, size_t dstlen, const char *want, const char *msg)
+{
+    char *s = strdup(src);
+    char *d = malloc(dstlen);
+    size_t n = mqvpn_utf8_copy_trunc(d, dstlen, s);
+    ASSERT_EQ_INT((int)n, (int)strlen(want), msg);
+    ASSERT_EQ_STR(d, want, msg);
+    free(d);
+    free(s);
+}
+
+static void
+test_utf8_copy_trunc(void)
+{
+    /* "イーサネット 7": six 3-byte characters, a space and a digit */
+    const char *eth7 =
+        "\xe3\x82\xa4\xe3\x83\xbc\xe3\x82\xb5\xe3\x83\x8d\xe3\x83\x83\xe3\x83\x88 7";
+    check_utf8_trunc(eth7, 16,
+                     "\xe3\x82\xa4\xe3\x83\xbc\xe3\x82\xb5\xe3\x83\x8d\xe3\x83\x83",
+                     "eth7 into 16: five whole characters");
+    check_utf8_trunc(eth7, 15, "\xe3\x82\xa4\xe3\x83\xbc\xe3\x82\xb5\xe3\x83\x8d",
+                     "eth7 into 15: cut after 2 bytes of a 3-byte character");
+    check_utf8_trunc(eth7, 14, "\xe3\x82\xa4\xe3\x83\xbc\xe3\x82\xb5\xe3\x83\x8d",
+                     "eth7 into 14: cut after 1 byte of a 3-byte character");
+    check_utf8_trunc(eth7, 21, eth7, "eth7 exact fit");
+    check_utf8_trunc(eth7, 64, eth7, "eth7 with room to spare");
+
+    check_utf8_trunc("a\xc3\xa9", 3, "a", "cut inside a 2-byte character");
+    check_utf8_trunc("a\xc3\xa9", 4, "a\xc3\xa9", "2-byte character exact fit");
+    /* U+1F600: a 4-byte character, cut after its 1st, 2nd and 3rd byte */
+    check_utf8_trunc("ab\xf0\x9f\x98\x80", 4, "ab", "cut after 1 of 4 bytes");
+    check_utf8_trunc("ab\xf0\x9f\x98\x80", 5, "ab", "cut after 2 of 4 bytes");
+    check_utf8_trunc("ab\xf0\x9f\x98\x80", 6, "ab", "cut after 3 of 4 bytes");
+    check_utf8_trunc("ab\xf0\x9f\x98\x80", 7, "ab\xf0\x9f\x98\x80", "4-byte exact fit");
+
+    /* ASCII: the same bytes and count as snprintf("%s") */
+    const char *ascii = "Wi-Fi 2";
+    for (size_t len = 1; len <= 10; len++) {
+        char want[16];
+        snprintf(want, len, "%s", ascii);
+        check_utf8_trunc(ascii, len, want, "ASCII matches snprintf");
+    }
+    check_utf8_trunc(eth7, 1, "", "dstlen 1 gives an empty string");
+    check_utf8_trunc("", 4, "", "empty source");
+
+    char guard = 'x';
+    ASSERT_EQ_INT((int)mqvpn_utf8_copy_trunc(&guard, 0, "abc"), 0, "dstlen 0: returns 0");
+    ASSERT_TRUE(guard == 'x', "dstlen 0: writes nothing");
+
+    /* Not UTF-8 to begin with: a cut backs off over at most 3 continuation
+     * bytes, so a run of them is cut, not emptied; other bytes cut like ASCII */
+    check_utf8_trunc("\x80\x80\x80\x80\x80\x80\x80\x80", 6, "\x80\x80",
+                     "continuation bytes only");
+    check_utf8_trunc("\xff\xfe\xff\xfe", 3, "\xff\xfe", "invalid lead bytes");
+    check_utf8_trunc("ab\xe3"
+                     "cd",
+                     4, "ab\xe3", "lone lead byte before the cut");
 }
 
 static void
@@ -2041,7 +2438,7 @@ test_resolve_port_leading_junk(void)
     ASSERT_EQ_INT(rc, -1, "empty port returns -1");
 }
 
-/* ── [Hybrid] section (H1) ──────────────────────────────────────────────── */
+/* ── [Hybrid] section ───────────────────────────────────────────────────── */
 
 static void
 test_hybrid_defaults_when_absent(void)
@@ -2138,10 +2535,9 @@ test_advanced_recv_rate_limit(void)
     unlink(p);
     ASSERT_EQ_INT(cfg.recv_rate_limit == 125000000ULL, 1, "json recv_rate_limit");
 
-    /* Range cap (MQVPN_RECV_RATE_LIMIT_MAX): values above it must be
-     * rejected (warn-and-continue, field keeps its default) — an
-     * over-range rate would overflow xquic's rate x srtt(us) u64 window
-     * product and pin the window at the MINIMUM, the opposite of intent. */
+    /* Values above MQVPN_RECV_RATE_LIMIT_MAX warn and keep the default: they
+     * would overflow xquic's rate x srtt(us) u64 product and pin the window at
+     * its minimum. */
     char over[128];
     snprintf(over, sizeof(over), "[Advanced]\nRecvRateLimit = %llu\n",
              (unsigned long long)MQVPN_RECV_RATE_LIMIT_MAX + 1);
@@ -2314,10 +2710,8 @@ test_hybrid_egress_acl_json(void)
                   "tcp_max_global_flows (json)");
 }
 
-/* [Hybrid] EgressAllow/EgressDeny is a hand-coded repeated key (config.c's
- * SEC_HYBRID case), NOT a cfg_keys[] scalar descriptor row — so this is the
- * only place a v6 entry needs its own parse-path test; there is no
- * scalar-parity row to add alongside it (see the table refactor, PR #185). */
+/* [Hybrid] EgressAllow/EgressDeny is a repeated key parsed in config.c's
+ * SEC_HYBRID case, not a cfg_keys[] row, so no scalar-parity row covers it. */
 static void
 test_hybrid_egress_acl_ini_v6(void)
 {
@@ -2434,6 +2828,66 @@ test_redundant_ini_bool(void)
 }
 
 static void
+test_client_mgmt_defaults(void)
+{
+    mqvpn_file_config_t c;
+    mqvpn_config_defaults(&c);
+    ASSERT_EQ_INT(c.client_mgmt_enabled, 0, "client_mgmt off by default");
+    ASSERT_EQ_INT(c.client_mgmt_persistent, 0, "client_mgmt_persistent off by default");
+    ASSERT_EQ_STR(c.client_mgmt_endpoint, "", "client_mgmt_endpoint default empty");
+    ASSERT_EQ_INT(c.client_mgmt_socket_mode, 0660, "client_mgmt_socket_mode default");
+    ASSERT_EQ_STR(c.client_mgmt_socket_group, "",
+                  "client_mgmt_socket_group default empty");
+}
+
+/* An invalid mode keeps the default instead of becoming some other mode. */
+static void
+test_client_mgmt_socket_mode(void)
+{
+    static const struct {
+        const char *v;
+        int want;
+    } cases[] = {{"0640", 0640}, {"640", 0640},   {"00000660", 0660}, {"7777", 07777},
+                 {"abc", 0660},  {"10000", 0660}, {"0660x", 0660},    {"689", 0660}};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char ini[64], json[96];
+        snprintf(ini, sizeof(ini), "[ClientManagement]\nSocketMode = %s\n", cases[i].v);
+        snprintf(json, sizeof(json), "{\"client_mgmt_socket_mode\":\"%s\"}", cases[i].v);
+        char *path = write_tmp(ini);
+        mqvpn_file_config_t c;
+        mqvpn_config_defaults(&c);
+        ASSERT_EQ_INT(mqvpn_config_load(&c, path), 0, "SocketMode: INI load ok");
+        unlink(path);
+        ASSERT_EQ_INT(c.client_mgmt_socket_mode, cases[i].want, cases[i].v);
+        mqvpn_config_defaults(&c);
+        ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(&c, json), 0,
+                      "SocketMode: JSON load ok");
+        ASSERT_EQ_INT(c.client_mgmt_socket_mode, cases[i].want, cases[i].v);
+    }
+}
+
+/* A truncated group name would be a different valid group. */
+static void
+test_client_mgmt_long_values_rejected(void)
+{
+    char *path = write_tmp("[ClientManagement]\n"
+                           "SocketGroup = abcdefghijklmnopqrstuvwxyz0123456\n");
+    mqvpn_file_config_t c;
+    mqvpn_config_defaults(&c);
+    ASSERT_EQ_INT(mqvpn_config_load(&c, path), 0, "long mgmt values: load ok");
+    unlink(path);
+    ASSERT_EQ_STR(c.client_mgmt_socket_group, "", "33-char SocketGroup is ignored");
+
+    path = write_tmp("[ClientManagement]\n"
+                     "SocketGroup = abcdefghijklmnopqrstuvwxyz012345\n");
+    mqvpn_config_defaults(&c);
+    ASSERT_EQ_INT(mqvpn_config_load(&c, path), 0, "max-length mgmt values: load ok");
+    unlink(path);
+    ASSERT_EQ_STR(c.client_mgmt_socket_group, "abcdefghijklmnopqrstuvwxyz012345",
+                  "32-char SocketGroup kept");
+}
+
+static void
 test_json_bool_strict(void)
 {
     /* A bool key must be a JSON true/false; a string such as "on" (or even
@@ -2454,6 +2908,26 @@ test_json_bool_strict(void)
     ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(&c, "{\"hybrid\":{\"enabled\":true}}"),
                   0, "hybrid enabled true loads");
     ASSERT_EQ_INT(c.hybrid.enabled, 1, "hybrid enabled true");
+}
+
+#define PARITY_PIN "I7FvtHlDziB1xdZGyn_LS3mEDKTQoCGvgGp4_4HRzvM"
+
+static void
+test_redundant_dedup_default_true(void)
+{
+    mqvpn_file_config_t c;
+    mqvpn_config_defaults(&c);
+    ASSERT_EQ_INT(c.redundant_dedup, 1, "defaults redundant_dedup");
+
+    mqvpn_config_defaults(&c);
+    char *path = write_tmp("[Multipath]\n");
+    ASSERT_EQ_INT(mqvpn_config_load(&c, path), 0, "empty ini");
+    unlink(path);
+    ASSERT_EQ_INT(c.redundant_dedup, 1, "empty ini redundant_dedup");
+
+    mqvpn_config_defaults(&c);
+    ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(&c, "{}"), 0, "empty json");
+    ASSERT_EQ_INT(c.redundant_dedup, 1, "empty json redundant_dedup");
 }
 
 static void
@@ -2479,6 +2953,7 @@ test_ini_json_scalar_parity(void)
                       "Address = vpn.parity.test:4433\n"
                       "ServerName = sni.parity.test\n"
                       "Insecure = true\n"
+                      "Pin = " PARITY_PIN "\n"
                       "[TLS]\n"
                       "Cert = /tmp/parity.crt\n"
                       "Key = /tmp/parity.key\n"
@@ -2486,6 +2961,12 @@ test_ini_json_scalar_parity(void)
                       "MaxClients = 120\n"
                       "[Control]\n"
                       "Listen = 127.0.0.2:9091\n"
+                      "[ClientManagement]\n"
+                      "Enabled = true\n"
+                      "Persistent = true\n"
+                      "Endpoint = /run/mqvpn/parity.sock\n"
+                      "SocketMode = 0640\n"
+                      "SocketGroup = mqvpnparity\n"
                       "[Multipath]\n"
                       "Scheduler = min_srtt\n"
                       "AllowClientScheduler = true\n"
@@ -2497,6 +2978,9 @@ test_ini_json_scalar_parity(void)
                       "ReinjectionHardDeadlineMs = 300\n"
                       "ReinjectionDeadlineLowerBoundMs = 10\n"
                       "Redundant = true\n"
+                      "RedundantDedup = false\n"
+                      "Bbr2FastConvergence = false\n"
+                      "Bbr2RttvarCompensation = false\n"
                       "[Reorder]\n"
                       "Enabled = true\n"
                       "MaxWaitMs = 55\n"
@@ -2543,12 +3027,18 @@ test_ini_json_scalar_parity(void)
                        "\"server_addr\":\"vpn.parity.test:4433\","
                        "\"tls_server_name\":\"sni.parity.test\","
                        "\"insecure\":true,"
+                       "\"pin\":\"" PARITY_PIN "\","
                        "\"cert_file\":\"/tmp/parity.crt\","
                        "\"key_file\":\"/tmp/parity.key\","
                        "\"auth_key\":\"parity-secret\","
                        "\"server_auth_key\":\"parity-secret\","
                        "\"max_clients\":120,"
                        "\"control_listen\":\"127.0.0.2:9091\","
+                       "\"client_mgmt_enabled\":true,"
+                       "\"client_mgmt_persistent\":true,"
+                       "\"client_mgmt_endpoint\":\"/run/mqvpn/parity.sock\","
+                       "\"client_mgmt_socket_mode\":\"0640\","
+                       "\"client_mgmt_socket_group\":\"mqvpnparity\","
                        "\"scheduler\":\"min_srtt\","
                        "\"allow_client_scheduler\":true,"
                        "\"request_server_scheduler\":true,"
@@ -2559,6 +3049,9 @@ test_ini_json_scalar_parity(void)
                        "\"reinjection_hard_deadline_ms\":300,"
                        "\"reinjection_deadline_lower_bound_ms\":10,"
                        "\"redundant\":true,"
+                       "\"redundant_dedup\":false,"
+                       "\"bbr2_fast_convergence\":false,"
+                       "\"bbr2_rttvar_compensation\":false,"
                        "\"reorder\":{"
                        "\"enabled\":true,"
                        "\"max_wait_ms\":55,"
@@ -2613,6 +3106,8 @@ test_ini_json_scalar_parity(void)
     ASSERT_EQ_INT(a.path_mtu, b.path_mtu, "parity path_mtu");
     ASSERT_EQ_INT(a.pmtud, b.pmtud, "parity pmtud");
     ASSERT_EQ_INT(a.max_clients, b.max_clients, "parity max_clients");
+    ASSERT_EQ_STR(a.server_pin, PARITY_PIN, "parity pin ini");
+    ASSERT_EQ_STR(b.server_pin, PARITY_PIN, "parity pin json");
     ASSERT_EQ_INT((int)a.init_max_path_id, (int)b.init_max_path_id,
                   "parity init_max_path_id");
     ASSERT_EQ_STR(a.reinjection, b.reinjection, "parity reinjection");
@@ -2625,6 +3120,8 @@ test_ini_json_scalar_parity(void)
                   "parity reinjection_deadline_lower_bound_ms");
     ASSERT_EQ_INT(a.redundant, 1, "parity ini redundant");
     ASSERT_EQ_INT(b.redundant, 1, "parity json redundant");
+    ASSERT_EQ_INT(a.redundant_dedup, 0, "parity ini redundant_dedup");
+    ASSERT_EQ_INT(b.redundant_dedup, 0, "parity json redundant_dedup");
     ASSERT_EQ_STR(a.auth_key, b.auth_key, "parity auth_key");
     ASSERT_EQ_STR(a.server_auth_key, b.server_auth_key, "parity server_auth_key");
     ASSERT_EQ_INT(a.reorder.mode, b.reorder.mode, "parity reorder mode");
@@ -2642,6 +3139,24 @@ test_ini_json_scalar_parity(void)
                   "parity allow_client_scheduler");
     ASSERT_EQ_INT(a.request_server_scheduler, b.request_server_scheduler,
                   "parity request_server_scheduler");
+    ASSERT_EQ_INT(a.client_mgmt_enabled, b.client_mgmt_enabled,
+                  "parity client_mgmt_enabled");
+    ASSERT_EQ_INT(a.client_mgmt_enabled, 1, "parity client_mgmt_enabled is non-default");
+    ASSERT_EQ_INT(a.client_mgmt_persistent, b.client_mgmt_persistent,
+                  "parity client_mgmt_persistent");
+    ASSERT_EQ_INT(a.client_mgmt_persistent, 1,
+                  "parity client_mgmt_persistent is non-default");
+    ASSERT_EQ_STR(a.client_mgmt_endpoint, b.client_mgmt_endpoint,
+                  "parity client_mgmt_endpoint");
+    ASSERT_EQ_STR(a.client_mgmt_endpoint, "/run/mqvpn/parity.sock",
+                  "parity client_mgmt_endpoint is non-default");
+    ASSERT_EQ_INT(a.client_mgmt_socket_mode, 0640, "INI client_mgmt_socket_mode");
+    ASSERT_EQ_INT(a.client_mgmt_socket_mode, b.client_mgmt_socket_mode,
+                  "parity client_mgmt_socket_mode");
+    ASSERT_EQ_STR(a.client_mgmt_socket_group, b.client_mgmt_socket_group,
+                  "parity client_mgmt_socket_group");
+    ASSERT_EQ_STR(a.client_mgmt_socket_group, "mqvpnparity",
+                  "parity client_mgmt_socket_group is non-default");
     ASSERT_EQ_INT(a.hybrid.enabled, b.hybrid.enabled, "parity hybrid enabled");
     ASSERT_EQ_INT(a.hybrid.tcp_mode, b.hybrid.tcp_mode, "parity hybrid tcp_mode");
     ASSERT_EQ_INT((int)a.hybrid.tcp_max_flows, (int)b.hybrid.tcp_max_flows,
@@ -2702,10 +3217,8 @@ test_ini_json_scalar_parity(void)
 static void
 test_ini_json_invalid_scalar_parity(void)
 {
-    /* Invalid values must leave the same struct outcome on both surfaces.
-     * (Warnings differ historically; only the resulting struct is pinned.)
-     * Every INI load must return 0: invalid scalars warn-and-continue, they
-     * never fail the load. */
+    /* Invalid values must leave the same struct on both surfaces (warnings may
+     * differ). Every INI load returns 0: invalid scalars warn and continue. */
     mqvpn_file_config_t a, b;
     int rc;
 
@@ -2731,12 +3244,7 @@ test_ini_json_invalid_scalar_parity(void)
     ASSERT_EQ_INT(a.max_clients, 64, "invalid max_clients ini -> 64");
     ASSERT_EQ_INT(b.max_clients, 64, "invalid max_clients json -> 64");
 
-    /* MaxClients PARSE-FAIL → 64 on both sides. NOTE: on the JSON side this
-     * passes against pre-refactor code for a coincidental reason (old code
-     * silently skips the write and the default happens to be 64); after A3
-     * the table writes the 64 fallback explicitly + warns (accepted
-     * deviation (2) in the plan background). The struct outcome is pinned
-     * either way, so this block stays in the A1 listing unconditionally. */
+    /* MaxClients parse failure → 64 on both sides. */
     p = write_tmp("[Auth]\nMaxClients = abc\n");
     mqvpn_config_defaults(&a);
     rc = mqvpn_config_load(&a, p);
@@ -2795,11 +3303,114 @@ test_ini_json_invalid_scalar_parity(void)
                   "invalid hybrid tcp json falls back to auto");
 }
 
-/* Table-driven round-trip test over MQVPN_SCHED_LIST / MQVPN_CC_LIST
- * (src/mqvpn_sched_names.h): every row must survive from_name(name) ==
- * enum and to_name(enum) == name. This is the mechanical parity check the
- * X-macro table exists for — a future row addition/removal is exercised
- * here automatically without editing this test. */
+static void
+test_user_spec_split(void)
+{
+    static const struct {
+        const char *in;
+        int rc;
+        const char *name, *key, *ip;
+    } t[] = {
+        {"alice:k", 0, "alice", "k", NULL},
+        {"alice:k:10.0.0.10", 0, "alice", "k", "10.0.0.10"},
+        {"alice:10.0.0.10", 0, "alice", "10.0.0.10", NULL},
+        {" alice : k : 10.0.0.10 ", 0, "alice", "k", "10.0.0.10"},
+        {"alice\t:\tk", 0, "alice", "k", NULL},
+        /* Valid IPv4 that is no client address: split here, refused later. */
+        {"alice:k:255.255.255.255", 0, "alice", "k", "255.255.255.255"},
+        /* Anything else after the second ':' is a mistyped address. */
+        {"alice:k:10.0.0.256", -2, NULL, NULL, NULL},
+        {"alice:k:10.0.0", -2, NULL, NULL, NULL},
+        {"alice:k:10.0.0.1/24", -2, NULL, NULL, NULL},
+        {"alice:k:10,0,0,1", -2, NULL, NULL, NULL},
+        {"alice:k:10.0.0.l", -2, NULL, NULL, NULL},
+        {"alice:k:10.0. 0.1", -2, NULL, NULL, NULL},
+        {"alice:k:fd00::1", -2, NULL, NULL, NULL},
+        {"alice:k:", -2, NULL, NULL, NULL},
+        {"alice:k: ", -2, NULL, NULL, NULL},
+        {"alice:k:10.0.0.1.", -2, NULL, NULL, NULL},
+        {"alice:k:10..0.1", -2, NULL, NULL, NULL},
+        {"alice:k:10.0.0.1.2", -2, NULL, NULL, NULL},
+        {"alice:k:10.0.0.10:", -2, NULL, NULL, NULL},
+        {"alice:a:b", -2, NULL, NULL, NULL},
+        {"alice:a:b:10.0.0.10", -2, NULL, NULL, NULL},
+        {"alice", -1, NULL, NULL, NULL},
+        {":k", -1, NULL, NULL, NULL},
+        {" :k", -1, NULL, NULL, NULL},
+        {"", -1, NULL, NULL, NULL},
+        {"alice:", -1, NULL, NULL, NULL},
+        {"alice: ", -1, NULL, NULL, NULL},
+        {"alice::10.0.0.10", -1, NULL, NULL, NULL},
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        char buf[64], *n = NULL, *k = NULL, *ip = NULL;
+        snprintf(buf, sizeof(buf), "%s", t[i].in);
+        ASSERT_EQ_INT(mqvpn_user_spec_split(buf, &n, &k, &ip), t[i].rc, t[i].in);
+        if (t[i].rc != 0) continue;
+        ASSERT_EQ_STR(n, t[i].name, t[i].in);
+        ASSERT_EQ_STR(k, t[i].key, t[i].in);
+        ASSERT_TRUE(t[i].ip ? (ip && strcmp(ip, t[i].ip) == 0) : ip == NULL, t[i].in);
+    }
+}
+
+/* A mistyped fixed address must fail the load, not become part of the key. */
+static void
+test_user_spec_mistyped_ip_fails_load(void)
+{
+    mqvpn_file_config_t cfg;
+    char *path = write_tmp("[Auth]\nUser=alice:k:10.0.0.999\n");
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(mqvpn_config_load(&cfg, path), -1, "INI mistyped fixed IP");
+    unlink(path);
+    ASSERT_EQ_INT(cfg.n_users, 0, "INI mistyped fixed IP adds no user");
+
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(
+        mqvpn_config_load_json_filecfg(&cfg, "{\"users\":[\"alice:k:10.0.0.999\"]}"), -1,
+        "JSON mistyped fixed IP");
+    ASSERT_EQ_INT(cfg.n_users, 0, "JSON mistyped fixed IP adds no user");
+
+    /* The object form is how a key that contains ':' is written. */
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(
+                      &cfg, "{\"users\":[{\"name\":\"alice\",\"key\":\"a:b\"}]}"),
+                  0, "JSON object key with ':'");
+    ASSERT_EQ_STR(cfg.users[0].key, "a:b", "JSON object key with ':' kept whole");
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(&cfg, "{\"users\":[\"alice:a:b\"]}"), -1,
+                  "JSON string key with ':'");
+
+    path = write_tmp("[Auth]\nUser = alice:a:b\n");
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(mqvpn_config_load(&cfg, path), -1, "INI key with ':'");
+    unlink(path);
+
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(
+        mqvpn_config_load_json_filecfg(&cfg, "{\"users\":[\" bob : k : 10.0.0.9 \"]}"), 0,
+        "JSON string spaces around ':'");
+    ASSERT_EQ_STR(cfg.users[0].name, "bob", "JSON spaced name");
+    ASSERT_EQ_STR(cfg.users[0].key, "k", "JSON spaced key");
+    ASSERT_EQ_STR(cfg.users[0].ip, "10.0.0.9", "JSON spaced fixed IP");
+
+    path = write_tmp("[Auth]\nUser = alice : k : 10.0.0.9/24\n");
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(mqvpn_config_load(&cfg, path), -1, "INI fixed IP with a prefix length");
+    unlink(path);
+
+    path = write_tmp("[Auth]\nUser = alice : k : 10.0.0.9\n");
+    mqvpn_config_defaults(&cfg);
+    ASSERT_EQ_INT(mqvpn_config_load(&cfg, path), 0, "INI spaces around ':'");
+    unlink(path);
+    ASSERT_EQ_INT(cfg.n_users, 1, "INI spaces around ':' adds the user");
+    ASSERT_EQ_STR(cfg.users[0].name, "alice", "INI spaced name");
+    ASSERT_EQ_STR(cfg.users[0].key, "k", "INI spaced key");
+    ASSERT_EQ_STR(cfg.users[0].ip, "10.0.0.9", "INI spaced fixed IP");
+}
+
+/* Every row of MQVPN_SCHED_LIST / MQVPN_CC_LIST (src/mqvpn_sched_names.h)
+ * must round-trip through from_name and to_name; new rows are covered
+ * automatically. */
 static void
 test_sched_cc_name_roundtrip(void)
 {
@@ -2837,10 +3448,58 @@ test_sched_cc_name_roundtrip(void)
     ASSERT_EQ_INT(mqvpn_reinj_from_name("dgram"), -1, "reinj from_name(dgram)");
 }
 
+static int
+pin_ini_rc(const char *val, mqvpn_file_config_t *c)
+{
+    char ini[1024];
+    snprintf(ini, sizeof(ini), "[Server]\nAddress = h:1\nPin = %s\n", val);
+    char *path = write_tmp(ini);
+    mqvpn_config_defaults(c);
+    int rc = mqvpn_config_load(c, path);
+    unlink(path);
+    return rc;
+}
+
+static void
+test_pin_malformed_is_fatal(void)
+{
+    mqvpn_file_config_t c;
+    char big[601];
+    memset(big, 'A', 600);
+    big[600] = '\0';
+
+    ASSERT_EQ_INT(pin_ini_rc("abc", &c), -1, "pin ini short");
+    ASSERT_EQ_INT(pin_ini_rc(big, &c), -1, "pin ini 600 chars");
+    ASSERT_EQ_INT(pin_ini_rc("I7FvtHlDziB1xdZGyn_LS3mEDKTQoCGvgGp4_4HRzv=", &c), -1,
+                  "pin ini bad char");
+    ASSERT_EQ_INT(pin_ini_rc("", &c), -1, "pin ini empty");
+    ASSERT_EQ_INT(pin_ini_rc(PARITY_PIN, &c), 0, "pin ini valid");
+    ASSERT_EQ_STR(c.server_pin, PARITY_PIN, "pin ini valid stored");
+
+    char json[800];
+    mqvpn_config_defaults(&c);
+    ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(&c, "{\"pin\":\"abc\"}"), -1,
+                  "pin json short");
+    mqvpn_config_defaults(&c);
+    ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(&c, "{\"pin\":123}"), -1,
+                  "pin json non-string");
+    snprintf(json, sizeof(json), "{\"pin\":\"%s\"}", big);
+    mqvpn_config_defaults(&c);
+    ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(&c, json), -1, "pin json 600 chars");
+    snprintf(json, sizeof(json), "{\"pin\":\"%s\"}", PARITY_PIN);
+    mqvpn_config_defaults(&c);
+    ASSERT_EQ_INT(mqvpn_config_load_json_filecfg(&c, json), 0, "pin json valid");
+    ASSERT_EQ_STR(c.server_pin, PARITY_PIN, "pin json valid stored");
+    mqvpn_config_defaults(&c);
+    ASSERT_EQ_INT(c.server_pin[0], '\0', "pin default unset");
+}
+
 int
 main(void)
 {
     test_defaults();
+    test_user_spec_split();
+    test_user_spec_mistyped_ip_fails_load();
     test_file_encoding();
     test_physical_line_numbers();
     test_host_port_strict();
@@ -2851,12 +3510,15 @@ main(void)
     test_parse_scheduler_wlb_udp_pin();
     test_parse_cc_ini();
     test_parse_cc_json();
+    test_parse_bbr2_flags();
     test_parse_init_max_path_id_bounds();
     test_parse_init_max_path_id_json_bounds();
     test_comments_whitespace();
     test_unknown_key_warns();
     test_missing_file_error();
     test_path_accumulation();
+    test_backup_path_ini();
+    test_backup_paths_json();
     test_dns_comma_split();
     test_boolean_parsing();
     test_mode_detection();
@@ -2874,6 +3536,9 @@ main(void)
     test_case_insensitive_section();
     test_unknown_section();
     test_dns_empty_entries();
+    test_dns_loads_as_written();
+    test_dns_server_ok();
+    test_win_tun_name_ok();
     test_semicolon_comment();
 
     /* kill switch tests */
@@ -2910,6 +3575,11 @@ main(void)
     test_subnet6_not_set();
     test_subnet6_duplicate_last_wins();
     test_auth_users_ini();
+    test_auth_users_key_update_keeps_ip();
+    test_auth_users_fixed_ip_ini();
+    test_auth_users_fixed_ip_json();
+    test_auth_users_fixed_ip_json_invalid();
+    test_auth_users_long_name_ini();
     test_auth_users_ini_invalid_ignored();
     test_json_config_load();
     test_json_client_config_load();
@@ -2921,6 +3591,8 @@ main(void)
 
     /* buffer boundary and edge case tests */
     test_tun_name_max_length();
+    test_long_utf8_names_survive();
+    test_utf8_copy_trunc();
     test_dns_exceeds_max();
     test_reconnect_interval_overflow();
     test_value_contains_equals();
@@ -2954,10 +3626,15 @@ main(void)
     test_hybrid_egress_acl_json();
 
     /* INI/JSON scalar-key parity */
+    test_client_mgmt_defaults();
+    test_client_mgmt_socket_mode();
+    test_client_mgmt_long_values_rejected();
     test_ini_json_scalar_parity();
+    test_redundant_dedup_default_true();
     test_redundant_ports_ini_json();
     test_redundant_ini_bool();
     test_json_bool_strict();
+    test_pin_malformed_is_fatal();
     test_ini_json_invalid_scalar_parity();
 
     /* JSON parser strictness */

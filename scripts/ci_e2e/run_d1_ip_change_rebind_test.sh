@@ -7,7 +7,7 @@
 # middle netns that NATs client traffic to the server. The server should
 # detect the new peer IP, validate via PATH_CHALLENGE / PATH_RESPONSE, and
 # then trip the D1 carve-out which resets the path's congestion window and
-# RTT estimator (xqc_send_ctl.c:331).
+# RTT estimator (xqc_send_ctl_on_path_migration() in xqc_send_ctl.c).
 #
 # Topology:
 #   client (vpn-client-d1ip) -- veth-c0/c1 -- middle (vpn-middle-d1ip)
@@ -51,12 +51,9 @@ if ! command -v iptables >/dev/null 2>&1; then
     exit 0
 fi
 
-# Graceful skip if conntrack not available — the existing UDP flow's
-# conntrack entry holds the original SNAT mapping; without `conntrack -F`
-# after the iptables rule swap, the active flow keeps using the old SNAT
-# source IP and the server never observes a peer address change → no
-# rebinding probe → test would silently FAIL on an otherwise-correct
-# binary.
+# conntrack is required: without `conntrack -F` after the rule swap, the live
+# flow keeps its old SNAT mapping, the server never sees a new peer address,
+# and the test would fail on a correct binary.
 if ! command -v conntrack >/dev/null 2>&1; then
     echo "SKIP: conntrack tool not available; IP-change test requires conntrack flush"
     echo "      to force the existing UDP flow to pick up the new SNAT rule."

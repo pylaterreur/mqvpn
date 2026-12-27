@@ -26,17 +26,10 @@ class MyVpnService : MqvpnVpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val configJson = intent?.getStringExtra(EXTRA_CONFIG_JSON)
-        val config = if (configJson != null) {
-            MqvpnConfig.fromJson(configJson)
-        } else {
-            restoreConfig()
-        } ?: run {
+        val config = resolveConfig(intent) ?: run {
             stopSelf()
             return START_NOT_STICKY
         }
-
-        persistConfig(config)
 
         startForeground(
             NOTIFICATION_ID,
@@ -53,7 +46,6 @@ class MyVpnService : MqvpnVpnService() {
             .setSession("mqvpn")
             .addAddress(info.assignedIp, info.prefix)
             .setMtu(info.mtu)
-            .setBlocking(true)
 
         builder.addRoute("0.0.0.0", 0)
 
@@ -61,7 +53,7 @@ class MyVpnService : MqvpnVpnService() {
         if (info.hasV6 && ip6 != null) {
             builder.addAddress(ip6, info.prefix6)
             builder.addRoute("::", 0)
-        } else if (config.killSwitch) {
+        } else if (blocksIpv6(config)) {
             builder.addRoute("::", 0)
         }
 
@@ -77,12 +69,9 @@ class MyVpnService : MqvpnVpnService() {
                 updateNotification("Connected: ${newState.tunnelInfo.assignedIp}")
             is MqvpnState.Reconnecting ->
                 updateNotification("Reconnecting...")
-            // Error details stay visible in the app UI (connect error +
-            // event log); an ongoing notification must not outlive the
-            // service, so both terminal states remove it. The explicit
-            // cancel() covers notifications re-posted via notify(), which
-            // can lose their foreground-service association and survive
-            // stopForeground (observed on Android 16).
+            // Both terminal states remove the notification (the app UI shows
+            // the error). cancel() too: a notification re-posted via notify()
+            // can survive stopForeground (seen on Android 16).
             is MqvpnState.Disconnected,
             is MqvpnState.Error -> {
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -104,35 +93,6 @@ class MyVpnService : MqvpnVpnService() {
 
     override fun onReconnectScheduled(delaySec: Int) {
         updateNotification("Reconnecting in ${delaySec}s...")
-    }
-
-    override fun onDestroy() {
-        clearPersistedConfig()
-        super.onDestroy()
-    }
-
-    // --- Config persistence ---
-
-    private fun persistConfig(config: MqvpnConfig) {
-        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
-            .putString(KEY_CONFIG_JSON, config.toJson())
-            .apply()
-    }
-
-    private fun restoreConfig(): MqvpnConfig? {
-        val json = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-            .getString(KEY_CONFIG_JSON, null) ?: return null
-        return try {
-            MqvpnConfig.fromJson(json)
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun clearPersistedConfig() {
-        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
-            .remove(KEY_CONFIG_JSON)
-            .apply()
     }
 
     // --- Notifications ---
@@ -161,11 +121,15 @@ class MyVpnService : MqvpnVpnService() {
     }
 
     companion object {
+        /**
+         * Whether a tunnel without IPv6 still takes the IPv6 default route, so that no IPv6 goes around it.
+         * Android blocks a family the VPN has nothing of, but an IPv6 DNS server alone lifts that block.
+         */
+        internal fun blocksIpv6(config: MqvpnConfig): Boolean =
+            config.killSwitch || config.dnsServers.any { ':' in it }
+
         private const val TAG = "MqvpnService"
         private const val CHANNEL_ID = "mqvpn_vpn"
         private const val NOTIFICATION_ID = 1
-        private const val PREFS_NAME = "mqvpn_service"
-        private const val KEY_CONFIG_JSON = "config_json"
-        private const val EXTRA_CONFIG_JSON = "mqvpn_config_json"
     }
 }

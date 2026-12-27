@@ -50,6 +50,7 @@ func runPureCases() -> Int {
         check(!pr.killSwitch && pr.autoReconnect, "protection defaults")
         let pp = PathPolicy(providerConfiguration: legacy)
         check(pp.wifi && pp.cellular && pp.anyEnabled, "path defaults")
+        check(pp.backup == [.cellular], "backup defaults to cellular")
         var kp = PathPolicy()
         kp[.wifi] = false
         check(kp == PathPolicy(wifi: false, cellular: true) && kp.enabledKinds == [.cellular] && kp[.cellular], "policy subscript")
@@ -58,11 +59,17 @@ func runPureCases() -> Int {
             check(SplitSettings(providerConfiguration: ["scheduler": NSNumber(value: raw)]).scheduler == nil, "scheduler \(raw) rejected")
         }
         check(SplitSettings(providerConfiguration: ["scheduler": NSNumber(value: 0)]).scheduler == .minrtt, "scheduler minrtt read")
+        check(SplitSettings(providerConfiguration: ["scheduler": NSNumber(value: 4)]).scheduler == .failover, "scheduler failover read")
+        check(SplitSettings(providerConfiguration: ["scheduler": NSNumber(value: 4)]).usesBackupPaths, "failover uses backup paths")
+        for raw in [0, 1] {
+            check(!SplitSettings(providerConfiguration: ["scheduler": NSNumber(value: raw)]).usesBackupPaths, "scheduler \(raw) has no backup paths")
+        }
+        check(!ls.usesBackupPaths, "legacy has no backup paths")
         var merged: [String: Any] = [:]
         for section: ProviderConfigSection in [ProtectionSettings(killSwitch: true), PathPolicy(wifi: false, cellular: true)] {
             section.merged(into: &merged)
         }
-        check(merged.count == 4 && ProtectionSettings(providerConfiguration: merged).killSwitch, "sections merge into one dict")
+        check(merged.count == 5 && ProtectionSettings(providerConfiguration: merged).killSwitch, "sections merge into one dict")
         for (w, c, any) in [(true, true, true), (true, false, true), (false, true, true), (false, false, false)] {
             check(PathPolicy(wifi: w, cellular: c).anyEnabled == any, "anyEnabled \(w) \(c)")
         }
@@ -74,15 +81,18 @@ func runPureCases() -> Int {
         check(ch(.minrtt, false) == .lowLatency, "choice minrtt")
         check(ch(nil, false) == .throughput, "choice nil")
         check(ch(.wlb, true) == .redundant && ch(.minrtt, true) == .redundant && ch(nil, true) == .redundant, "choice redundant")
+        check(ch(.failover, false) == .backup, "choice failover")
         // write matrix; ports kept
         let base = SplitSettings(scheduler: nil, redundantEnabled: false, redundantPorts: [4200], redundantPortsMalformed: false)
         let t1 = base.tapped(.throughput), t2 = base.tapped(.lowLatency), t3 = base.tapped(.redundant)
+        let t4 = base.tapped(.backup)
+        check(t4.scheduler == .failover && !t4.redundantEnabled, "tap backup")
         check(t1.scheduler == .wlb && !t1.redundantEnabled, "tap throughput")
         check(t2.scheduler == .minrtt && !t2.redundantEnabled, "tap lowLatency")
         check(t3.scheduler == .minrtt && t3.redundantEnabled, "tap redundant")
         check(t1.redundantPorts == [4200] && t2.redundantPorts == [4200] && t3.redundantPorts == [4200], "tap keeps ports")
         // round trip
-        for s in [base, t1, t2, t3] {
+        for s in [base, t1, t2, t3, t4] {
             var m: [String: Any] = [:]
             s.merged(into: &m)
             check(SplitSettings(providerConfiguration: m) == s, "split round-trip")
@@ -95,7 +105,24 @@ func runPureCases() -> Int {
         PathPolicy(wifi: false, cellular: true).merged(into: &mk)
         check(ProtectionSettings(providerConfiguration: mk) == ProtectionSettings(killSwitch: true, autoReconnect: false), "protection round-trip")
         check(PathPolicy(providerConfiguration: mk) == PathPolicy(wifi: false, cellular: true), "path round-trip")
-        check(mk["pathWifi"] != nil && mk["pathCellular"] != nil && mk["killSwitch"] != nil && mk["autoReconnect"] != nil, "policy keys")
+        check(!PacketSizeSettings(providerConfiguration: legacy).pmtud, "pmtud defaults off")
+        check(PacketSizeSettings(providerConfiguration: PacketSizeSettings(pmtud: true).toProviderConfiguration()).pmtud, "pmtud round-trip")
+        check(!PacketSizeSettings(providerConfiguration: ["pmtud": NSNumber(value: 1)]).pmtud, "pmtud must be a bool")
+        check(TunnelDNSSettings(providerConfiguration: legacy).effective == ["1.1.1.1", "8.8.8.8"], "dns default")
+        let dns = TunnelDNSSettings(servers: ["2620:fe::fe", "9.9.9.9"])
+        let dnsBack = TunnelDNSSettings(providerConfiguration: dns.toProviderConfiguration())
+        check(dnsBack == dns && dnsBack.effective == dns.servers, "dns round-trip")
+        check(mk["pathWifi"] != nil && mk["pathCellular"] != nil && mk["pathBackup"] != nil && mk["killSwitch"] != nil && mk["autoReconnect"] != nil, "policy keys")
+        for b: Set<TransportKind> in [[.wifi], [], [.wifi, .cellular]] {
+            var bk: [String: Any] = [:]
+            PathPolicy(backup: b).merged(into: &bk)
+            check(PathPolicy(providerConfiguration: bk).backup == b, "backup round-trip \(b.count)")
+        }
+        var bo: [String: Any] = [:]
+        PathPolicy(backup: [.wifi, .cellular]).merged(into: &bo)
+        check(bo["pathBackup"] as? [String] == ["cellular", "wifi"], "backup written sorted")
+        check(PathPolicy(providerConfiguration: ["pathBackup": ["wifi", "nope"]]).backup == [.wifi], "unknown backup kind dropped")
+        check(PathPolicy(providerConfiguration: ["pathBackup": 3]).backup == [.cellular], "malformed backup reads default")
         // malformed ports
         let bad: [[Any]] = [[NSNumber(value: true)], [NSNumber(value: 0)], [NSNumber(value: 65536)],
                             [NSNumber(value: 80), "x"], [NSNumber(value: 1.5)],
@@ -456,6 +483,7 @@ func runPureCases() -> Int {
         let cards = pathCards(paths: [p("en0", 1, .wifi), p("pdp_ip0", 3, .cellular), p("utun9")], available: [.wifi, .cellular], sample: smp)
         check(cards.map { $0.kind } == [.wifi, .cellular] && cards.map { $0.name } == ["Wi-Fi", "Cellular"], "pc order/names")
         check(cards.map { $0.available } == [true, true] && cards.map { $0.active } == [true, false], "pc avail/active")
+        check(cards.map { $0.connected } == [true, true], "pc standby backup is connected")
         check(cards[0].rateBps == 40_000_000 && cards[0].barFraction == 1 && cards[1].barFraction == 0.25, "pc rate/bar")
         check(cards[0].sub == "en0" && cards[1].sub == "May use mobile data", "pc subs")
         let un = pathCards(paths: [], available: [.wifi], sample: nil)
@@ -463,11 +491,40 @@ func runPureCases() -> Int {
         check(un.allSatisfy { $0.rateBps == 0 && $0.barFraction == 0 }, "pc no sample")
         check(pathCards(paths: [], available: [.wifi], sample: nil)[0].sub == "Ready", "pc ready")
         let uc = usingCounts(cards: cards)
-        check(uc.n == 1 && uc.m == 1, "using counts \(uc)")
+        check(uc.n == 2 && uc.m == 2, "using counts \(uc)")
+        // Wi-Fi failed (degraded): the standby cellular backup carries the traffic and stays listed.
+        let failed = pathCards(paths: [p("en0", 2, .wifi), p("pdp_ip0", 3, .cellular)], available: [.wifi, .cellular], sample: smp)
+        let fc = usingCounts(cards: failed)
+        check(failed.map { $0.connected } == [false, true] && fc.n == 1 && fc.m == 1, "using counts after failover \(fc)")
+        // failoverBanner (Android DeriveTest)
+        let wifiUp = [p("en0", 1, .wifi), p("pdp_ip0", 3, .cellular)]
+        let wifiGone = [p("en0", 4, .wifi), p("pdp_ip0", 3, .cellular)]   // a removed path lingers as closed
+        let lostB = failoverBanner(prev: wifiUp, next: wifiGone, wasActive: [.wifi], backup: true, current: nil)
+        check(lostB == BannerView(text: "Wi-Fi lost — traffic continues on Cellular.", tone: .warn), "banner lost primary")
+        check(failoverBanner(prev: wifiGone, next: wifiGone, wasActive: [.wifi], backup: true, current: lostB) == lostB, "banner kept")
+        check(failoverBanner(prev: wifiGone, next: wifiUp, wasActive: [.wifi], backup: true, current: lostB) == nil, "banner cleared on return")
+        check(failoverBanner(prev: wifiGone, next: [p("en0", 4, .wifi), p("pdp_ip0", 4, .cellular)], wasActive: [.wifi], backup: true, current: lostB) == nil, "banner cleared when the backup goes too")
+        check(failoverBanner(prev: wifiUp, next: [p("en0", 1, .wifi)], wasActive: [.wifi], backup: true, current: nil) == nil, "banner backup lost")
+        let share = [p("en0", 1, .wifi), p("pdp_ip0", 1, .cellular)]
+        let shareDown = [p("en0", 2, .wifi), p("pdp_ip0", 1, .cellular)]
+        check(failoverBanner(prev: share, next: shareDown, wasActive: [.wifi, .cellular], backup: false, current: nil)?.tone == .warn, "banner lost sharing")
+        check(failoverBanner(prev: shareDown, next: share, wasActive: [.wifi, .cellular], backup: false, current: nil)
+            == BannerView(text: "Wi-Fi is back — sharing traffic across both connections again.", tone: .ok), "banner back")
+        check(failoverBanner(prev: [], next: share, wasActive: [.wifi, .cellular], backup: false, current: nil)?.text
+            == "Wi-Fi and Cellular are back — sharing traffic across both connections again.", "banner plural back")
+        check(failoverBanner(prev: share, next: [], wasActive: [.wifi, .cellular], backup: false, current: lostB) == nil, "banner none remaining")
+        check(failoverBanner(prev: [p("en0", 0, .wifi)], next: share, wasActive: [], backup: false, current: nil) == nil, "banner fresh connect")
         let both = PathPolicy(wifi: true, cellular: true)
         check(both.setting(.wifi, on: false) == PathPolicy(wifi: false, cellular: true), "policy wifi off")
         check(PathPolicy(wifi: false, cellular: true).setting(.cellular, on: false) == nil, "policy refuses last off")
         check(PathPolicy(wifi: false, cellular: true).setting(.wifi, on: true) == both, "policy wifi back on")
+        check(both.role(.cellular) == .backup && both.role(.wifi) == .use, "role by backup membership")
+        check(PathPolicy(wifi: false, cellular: true, backup: [.wifi]).role(.wifi) == .off, "role off wins")
+        check(both.setting(.cellular, role: .use) == PathPolicy(wifi: true, cellular: true, backup: []), "role use leaves the backups")
+        check(both.setting(.wifi, role: .backup) == PathPolicy(wifi: true, cellular: true, backup: [.wifi, .cellular]), "role backup joins the backups")
+        check(both.setting(.cellular, role: .off) == PathPolicy(wifi: true, cellular: false, backup: [.cellular]), "role off keeps the backups")
+        check(PathPolicy(wifi: true, cellular: false).setting(.wifi, role: .off) == nil, "role refuses last off")
+        check(PathPolicy(wifi: false, cellular: true).setting(.wifi, role: .backup) == PathPolicy(wifi: true, cellular: true, backup: [.wifi, .cellular]), "role backup turns it on")
 
         check(fmtMbps(46_300_000) == "46.3" && fmtMbps(123_400_000) == "123", "dv fmtMbps")
         check(fmtDownloadRate(46_300_000) == "↓ 46.3 Mbps" && fmtDownloadRate(0) == "↓ 0.0 Mbps", "dv download rate label")
@@ -542,6 +599,177 @@ func runPureCases() -> Int {
               && ProtectionSettings(killSwitch: false, autoReconnect: true).reconnects, "reconnects = auto || kill switch")
     }
 
+    // TeardownSequence: one run, every step in order
+    do {
+        var order: [String] = []
+        TeardownSequence.run(
+            detach: { order.append("detach") },
+            disconnect: { order.append("disconnect") },
+            resolveStart: { order.append("resolveStart") },
+            stopPaths: { order.append("stopPaths") },
+            destroy: { order.append("destroy") },
+            complete: { order.append("complete") })
+        check(order == ["detach", "disconnect", "resolveStart", "stopPaths", "destroy", "complete"],
+              "teardown: linear order: \(order)")
+    }
+
+    // TickLoop: tasks, stop and close, periodics and step against a fake
+    // platform (FakeTickPlatform). Every await is bounded by 2 s.
+    do {
+        func awaitSem(_ s: DispatchSemaphore) -> Bool { s.wait(timeout: .now() + 2) == .success }
+        @Sendable func awaitCond(_ cond: () -> Bool) -> Bool {
+            let deadline = DispatchTime.now() + 2
+            while !cond() { if DispatchTime.now() > deadline { return false }; usleep(1000) }
+            return true
+        }
+        /// Stops the loop and waits for close, so no case leaves a thread behind.
+        func finish(_ loop: TickLoop, _ f: FakeTickPlatform) -> Bool {
+            loop.stop {}
+            return awaitSem(f.closed)
+        }
+        let me = ObjectIdentifier(Thread.current)
+
+        // 1: 100 tasks from another thread run in order on one loop thread
+        do {
+            let f = FakeTickPlatform(), loop = TickLoop(name: "mqvpn.tick")
+            f.start(loop)
+            let done = DispatchSemaphore(value: 0)
+            let enq = Thread {
+                f.with { f.ids["enq"] = ObjectIdentifier(Thread.current) }
+                for i in 0..<100 {
+                    loop.perform {
+                        f.with { f.order.append(i); f.taskThreads.insert(ObjectIdentifier(Thread.current)) }
+                        if i == 99 { done.signal() }
+                    }
+                }
+            }
+            enq.start()
+            check(awaitSem(done), "TickLoop 1: 100 tasks ran")
+            // A late-starting loop runs all 100 in its first batch, before its first wait.
+            check(awaitCond { f.with { !f.timeouts.isEmpty } }, "TickLoop 1: loop waits")
+            f.with {
+                check(f.order == Array(0..<100), "TickLoop 1: FIFO")
+                check(f.taskThreads.count == 1, "TickLoop 1: one thread")
+                let t = f.taskThreads.first
+                check(t != nil && t != me && t != f.ids["enq"], "TickLoop 1: the loop's own thread")
+                check(!f.timeouts.isEmpty && f.timeouts.allSatisfy { $0 == -1 }, "TickLoop 1: waits with no timeout")
+            }
+            check(finish(loop, f), "TickLoop 1: closed")
+        }
+        // 2: tasks queued before stop run before the finalizer
+        do {
+            let f = FakeTickPlatform(), loop = TickLoop(name: "mqvpn.tick")
+            f.start(loop)
+            loop.perform { f.with { f.log.append("A") } }
+            loop.perform { f.with { f.log.append("B") } }
+            check(loop.stop { f.with { f.log.append("F") } }, "TickLoop 2: stop accepted")
+            check(awaitSem(f.closed), "TickLoop 2: closed")
+            f.with {
+                check(f.tasks == ["A", "B", "F", "close"], "TickLoop 2: A, B, F, close: \(f.log)")
+                check(f.log.suffix(2) == ["F", "close"], "TickLoop 2: nothing between F and close: \(f.log)")
+            }
+        }
+        // 3: perform after stop is refused and never runs
+        do {
+            let f = FakeTickPlatform(), loop = TickLoop(name: "mqvpn.tick")
+            f.start(loop)
+            check(loop.stop {}, "TickLoop 3: stop accepted")
+            check(!loop.perform { f.with { f.log.append("X") } }, "TickLoop 3: perform refused")
+            usleep(200_000)
+            f.with { check(!f.log.contains("X"), "TickLoop 3: refused body never ran") }
+            check(awaitSem(f.closed), "TickLoop 3: closed")
+        }
+        // 4: close runs once, after the finalizer, on the loop thread; no wake after it
+        do {
+            let f = FakeTickPlatform(), loop = TickLoop(name: "mqvpn.tick")
+            f.start(loop)
+            loop.stop { f.with { f.log.append("F"); f.ids["F"] = ObjectIdentifier(Thread.current) } }
+            check(awaitSem(f.closed), "TickLoop 4: closed")
+            check(!loop.perform {} && !loop.stop {}, "TickLoop 4: refused after close")
+            f.with {
+                check(f.tasks == ["F", "close"] && f.closes == 1, "TickLoop 4: close once after F: \(f.log)")
+                check(f.log.suffix(2) == ["F", "close"], "TickLoop 4: nothing between F and close: \(f.log)")
+                check(f.ids["close"] != nil && f.ids["close"] == f.ids["F"] && f.ids["F"] != me, "TickLoop 4: close on the loop thread")
+                check(!f.wakeAfterClose, "TickLoop 4: no wake after close")
+            }
+        }
+        // 5: a loop that was never started refuses
+        do {
+            let f = FakeTickPlatform(), loop = TickLoop(name: "mqvpn.tick")
+            check(!loop.perform { f.with { f.log.append("X") } } && !loop.stop {}, "TickLoop 5: refused before start")
+            f.with { check(f.log.isEmpty && f.timeouts.isEmpty, "TickLoop 5: nothing ran") }
+        }
+        // 6: a 50 ms periodic fires repeatedly and caps the wait
+        do {
+            let f = FakeTickPlatform(), loop = TickLoop(name: "mqvpn.tick")
+            f.start(loop)
+            loop.perform {
+                f.with { f.timeouts.removeAll(); f.registeredAt = DispatchTime.now().uptimeNanoseconds }
+                loop.every(0.05) { f.with { f.fires += 1 } }
+            }
+            check(awaitCond { f.with { f.fires >= 3 } }, "TickLoop 6: fires repeatedly")
+            f.with {
+                let elapsed = DispatchTime.now().uptimeNanoseconds - f.registeredAt
+                // Each fire comes at least one interval after the previous one (the first after every).
+                check(UInt64(f.fires) * 50_000_000 <= elapsed, "TickLoop 6: \(f.fires) fires in \(elapsed / 1_000_000) ms")
+                // Per fire: the capped wait, and at most one more if the semaphore returns
+                // just before the due time; plus the one in progress and one woken by the
+                // registering perform's wake. A loop polling with wait(0) exceeds it.
+                check(f.timeouts.count <= 2 * f.fires + 2, "TickLoop 6: \(f.timeouts.count) waits for \(f.fires) fires")
+                check(!f.timeouts.isEmpty && f.timeouts.allSatisfy { (0...50).contains($0) }, "TickLoop 6: waits capped: \(f.timeouts)")
+            }
+            check(finish(loop, f), "TickLoop 6: closed")
+        }
+        // 7: step's timeout is used as is; a task runs before the next step
+        do {
+            let f = FakeTickPlatform(), loop = TickLoop(name: "mqvpn.tick")
+            f.stepMs = 5
+            f.start(loop)
+            check(awaitCond { f.with { f.timeouts.count >= 3 } }, "TickLoop 7: loop waits")
+            loop.perform { f.with { f.log.append("T") } }
+            check(awaitCond { f.with { f.log.firstIndex(of: "T").map { $0 + 1 < f.log.count } ?? false } }, "TickLoop 7: T ran")
+            f.with {
+                let i = f.log.firstIndex(of: "T")!
+                check(f.log[i + 1] == "step", "TickLoop 7: T before the next step: \(f.log[i...])")
+                check(f.timeouts.allSatisfy { $0 == 5 }, "TickLoop 7: waits of 5 ms")
+            }
+            check(finish(loop, f), "TickLoop 7: closed")
+        }
+        // 8: four threads perform while a fifth stops
+        do {
+            let f = FakeTickPlatform(), loop = TickLoop(name: "mqvpn.tick")
+            f.start(loop)
+            let senders = DispatchSemaphore(value: 0)
+            var threads: [Thread] = []
+            for t in 0..<4 {
+                threads.append(Thread {
+                    for i in 0..<1000 {
+                        let id = t * 1000 + i
+                        let ok = loop.perform { f.with { f.order.append(id) } }
+                        f.with { if ok { f.accepted.append(id) } else { f.refused += 1 } }
+                    }
+                    senders.signal()
+                })
+            }
+            threads.append(Thread {
+                // Spins rather than sleeps, so stop lands while the senders still run.
+                let deadline = DispatchTime.now() + 2
+                while f.with({ f.order.count < 100 }) && DispatchTime.now() < deadline {}
+                loop.stop { f.with { f.ranBeforeF = f.order.count } }
+            })
+            threads.forEach { $0.start() }
+            var sent = true
+            for _ in 0..<4 { sent = awaitSem(senders) && sent }
+            check(sent && awaitSem(f.closed), "TickLoop 8: senders done and closed")
+            f.with {
+                check(f.ranBeforeF == f.order.count, "TickLoop 8: nothing ran after F")
+                check(f.order.sorted() == f.accepted.sorted(), "TickLoop 8: accepted tasks ran exactly once, refused never")
+                check(f.accepted.count + f.refused == 4000, "TickLoop 8: every perform answered")
+                check(f.closes == 1, "TickLoop 8: close once")
+            }
+        }
+    }
+
     // SnapshotIngestState: boot change ordering
     do {
         func smp(_ seq: UInt64) -> TunnelSample {
@@ -579,7 +807,85 @@ func runPureCases() -> Int {
         check(st.accept(replyEpoch: eb, isUp: true, snapshot: snap(boot: 2, seq: 4, ts: 22, samples: [])) == .drop, "ingest: pre-session reply dropped")
     }
 
+    func runServerPinCases() {
+        let PIN = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        let srv = ServerSettings(host: "203.0.113.5", port: 8443, serverName: "", authKey: "k", insecure: false, pin: PIN)
+        let dict = srv.toProviderConfiguration()
+        check(dict["serverPin"] as? String == PIN, "pin written")
+        check(dict.values.allSatisfy { ($0 as? String) != "k" }, "key not in providerConfiguration")
+        check(ServerSettings(providerConfiguration: dict, authKey: "k") == srv, "pin read back")
+        var old = dict; old.removeValue(forKey: "serverPin")            // saved before the pin existed
+        check(ServerSettings(providerConfiguration: old, authKey: "k")?.pin == "", "absent key = no pin")
+        var wrong = dict; wrong["serverPin"] = NSNumber(value: 1)
+        check(ServerSettings(providerConfiguration: wrong, authKey: "k") == nil, "wrong-typed pin is corrupt")
+        for damaged in [" ", " " + PIN, PIN + "\n"] {                    // never trimmed into "no pin" or a clean pin
+            var d = dict; d["serverPin"] = damaged
+            check(ServerSettings(providerConfiguration: d, authKey: "k")?.pin == damaged, "pin kept as stored")
+            check(ServerSettings(providerConfiguration: d, authKey: "k")?.pinUse == .use(damaged), "damaged pin goes to the setter, which rejects it")
+        }
+        check(srv.pinUse == .use(PIN), "pin alone is used")
+        check(ServerSettings(host: "h", port: 443, serverName: "", authKey: "k", insecure: false).pinUse == .none, "no pin")
+        check(ServerSettings(host: "h", port: 443, serverName: "", authKey: "k", insecure: true, pin: PIN).pinUse == .refuse, "pin + insecure refused")
+        check(ServerSettings(host: "h", port: 443, serverName: "", authKey: "k", insecure: false, pin: "\u{0}" + PIN).pinUse == .refuse, "NUL-led pin refused, not read as empty")
+    }
+    func runDraftServerCases() {
+        let PIN = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        let srv = ServerSettings(host: "203.0.113.5", port: 8443, serverName: "", authKey: "k", insecure: false, pin: PIN)
+        var d = AppDraft(); d.setServer(srv)
+        check(d.serverPin == PIN && d.authKey == "k" && d.insecure == false && d.tlsServerName == "", "setServer copies the server part")
+        check(d.serverSettings() == srv, "draft -> server keeps the pin")
+        var back = AppDraft()        // draft -> ServerSettings -> providerConfiguration -> ServerSettings -> draft
+        back.setServer(ServerSettings(providerConfiguration: d.serverSettings()!.toProviderConfiguration(), authKey: d.authKey)!)
+        check(back.serverPin == PIN, "pin survives the stored form")
+        var e = AppDraft(); e.addressText = "not a host!!"
+        check(e.serverSettings() == nil, "unparsable address")
+    }
+    runServerPinCases()
+    runDraftServerCases()
+
     return failures
+}
+
+/// TickLoop's platform for the pure cases: wait blocks on a semaphore with
+/// the timeout (none when < 0) and wake signals it, so a wake before the wait
+/// is not lost. Every field is read and written under `with`.
+private final class FakeTickPlatform {
+    private let lock = NSLock()
+    private let sem = DispatchSemaphore(value: 0)
+    let closed = DispatchSemaphore(value: 0)
+    var stepMs: Int32 = -1
+    var timeouts: [Int32] = []
+    var log: [String] = []
+    var order: [Int] = []
+    var accepted: [Int] = []
+    var ranBeforeF = -1
+    var refused = 0
+    var registeredAt: UInt64 = 0
+    var fires = 0
+    var closes = 0
+    var wakeAfterClose = false
+    var taskThreads = Set<ObjectIdentifier>()
+    var ids: [String: ObjectIdentifier] = [:]
+
+    /// `log` without the loop's own "step" and "wait" entries.
+    var tasks: [String] { log.filter { $0 != "step" && $0 != "wait" } }
+
+    func with<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
+
+    func start(_ loop: TickLoop) {
+        loop.start(wait: { t in
+            self.with { self.timeouts.append(t); self.log.append("wait") }
+            if t < 0 { self.sem.wait() } else { _ = self.sem.wait(timeout: .now() + .milliseconds(Int(t))) }
+        }, wake: {
+            self.with { if self.closes > 0 { self.wakeAfterClose = true } }
+            self.sem.signal()
+        }, step: {
+            self.with { self.log.append("step"); return self.stepMs }
+        }, close: {
+            self.with { self.closes += 1; self.log.append("close"); self.ids["close"] = ObjectIdentifier(Thread.current) }
+            self.closed.signal()
+        })
+    }
 }
 
 // MARK: - SettingsCore (async, @MainActor)
@@ -587,11 +893,13 @@ func runPureCases() -> Int {
 private final class FakeDraftStore: DraftStore {
     var persisted: [AppDraft] = []
     var failNext = false
+    var failAll = false
     var onPersist: ((AppDraft) async -> Void)?
     struct Boom: Error {}
     func persist(_ draft: AppDraft) async throws {
         await onPersist?(draft)
         await Task.yield()
+        if failAll { throw Boom() }
         if failNext { failNext = false; throw Boom() }
         persisted.append(draft)
     }
@@ -647,6 +955,21 @@ func runSettingsCoreCases() async -> Int {
     d.split.redundantEnabled = false
     d.redundantPortsText = "443,bad"
     check(d.isValid, "redundant text ignored when off")
+    for t in ["", " ", ",", " , "] { check(TunnelDNSSettings.parse(t) == [], "dns blank '\(t)'") }
+    check(TunnelDNSSettings.parse(" 9.9.9.9 ,,2620:fe::fe, ") == ["9.9.9.9", "2620:fe::fe"], "dns trimmed, in order")
+    for t in ["10.0.0.1", "2001:DB8::1", "fd00::", "64:ff9b::192.0.2.1", "::ffff:192.0.2.1"] {
+        check(TunnelDNSSettings.parse(t) == [t], "dns accept \(t)")
+    }
+    for t in ["dns.example", "9.9.9.9\u{0}x", "9.9.9", "9.9.9.256", "9.9.9.9:53", "9.9.9.9 1.1.1.1", "[2620:fe::fe]", "fe80::1%en0", "1::2::3",
+              "127.0.0.1", "0.0.0.0", "::1", "::", "::ffff:127.0.0.1", "::ffff:0.0.0.0"] {
+        check(TunnelDNSSettings.parse("1.1.1.1, " + t) == nil, "dns reject \(t)")
+    }
+    check(TunnelDNSSettings.parse("10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4")?.count == 4, "dns four")
+    check(TunnelDNSSettings.parse("10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4,10.0.0.5") == nil, "dns five")
+    d.dnsServersText = "dns.example"
+    check(d.fieldErrors()[.dnsServers] == "Enter up to 4 IPv4 or IPv6 addresses, comma-separated", "err dns")
+    d.dnsServersText = "9.9.9.9, 2620:fe::fe"
+    check(d.isValid && d.dns.servers == ["9.9.9.9", "2620:fe::fe"], "dns text to servers")
     d.paths = PathPolicy(wifi: false, cellular: false)
     check(d.fieldErrors()[.paths] == "Turn on at least one connection type", "err paths")
 
@@ -780,6 +1103,265 @@ func runSettingsCoreCases() async -> Int {
         let (c, st) = make(AppDraft(), persisted: false)
         c.update { $0.addressText = "example.net" }
         check(await c.flush() && st.persisted.count == 1, "post-skip valid edit autosaves")
+    }
+    failures += await runLinkPromptCases()
+    return failures
+}
+
+// MARK: - SettingsCore link prompt
+
+@MainActor
+private func runLinkPromptCases() async -> Int {
+    var failures = 0
+    func check(_ cond: Bool, _ msg: String) { if !cond { failures += 1; print("FAIL: \(msg)") } }
+    let PIN = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let link = ConnectLink(host: "203.0.113.5", port: 8443, authKey: "newkey", pin: PIN)
+    let OK = LinkParse.ok(link)
+    let confirmUnbusy = LinkPrompt.confirm(server: "203.0.113.5:8443", pinned: true, busy: false, error: nil)
+    func base() -> AppDraft { var d = AppDraft(); d.addressText = "example.net:443"; d.authKey = "oldkey"; return d }
+    func make(_ parsed: LinkParse = OK, persisted: Bool = true) -> (SettingsCore, FakeDraftStore) {
+        let st = FakeDraftStore()
+        let c = SettingsCore(store: st)
+        c.load(initial: base(), persisted: persisted)
+        c.parseLink = { _ in parsed }
+        return (c, st)
+    }
+
+    // 1: pinned link prompts, confirm applies and saves once
+    do {
+        let (c, st) = make()
+        var calls = 0; c.onChange = { calls += 1 }
+        c.offerLink("mqvpn://x")
+        check(c.linkPrompt == confirmUnbusy && c.draft == base() && c.inputEpoch == 0 && calls > 0, "1: offer prompts, draft untouched")
+        await c.confirmLink()
+        check(c.draft == base().withLink(link) && st.persisted == [c.draft], "1: applied and saved once")
+        check(c.linkPrompt == nil && c.inputEpoch == 1 && c.lastPersisted == c.draft, "1: prompt cleared, epoch 0 -> 1")
+    }
+    // 2: no pin -> pinned false, clears stored pin
+    do {
+        var d = base(); d.serverPin = PIN
+        let st = FakeDraftStore(); let c = SettingsCore(store: st); c.load(initial: d, persisted: true)
+        c.parseLink = { _ in .ok(ConnectLink(host: "203.0.113.5", port: 8443, authKey: "k2", pin: "")) }
+        c.offerLink("l")
+        check(c.linkPrompt == .confirm(server: "203.0.113.5:8443", pinned: false, busy: false, error: nil), "2: pinned false")
+        await c.confirmLink()
+        check(c.draft.serverPin == "" && c.draft.authKey == "k2", "2: stored pin cleared")
+        check(st.persisted.last?.serverPin == "" && st.persisted.count == 1, "2: saved draft has no pin")
+    }
+    // 3, 4: rejections touch nothing and echo nothing
+    do {
+        let (c, st) = make(.invalid)
+        c.offerLink("mqvpn://secret-text-123")
+        check(c.linkPrompt == .rejected("This is not a valid mqvpn link"), "3: invalid message")
+        if case .rejected(let m)? = c.linkPrompt { check(!m.contains("secret-text-123"), "3: no offered text") }
+        check(c.draft == base() && st.persisted.isEmpty && c.inputEpoch == 0, "3: untouched")
+        let (c2, _) = make(.unusableKey)
+        c2.offerLink("l")
+        check(c2.linkPrompt == .rejected("This link's access key can't be used in the app"), "4: unusable key message")
+    }
+    // 5: trimmed before parsing
+    do {
+        let (c, _) = make()
+        var seen: String?
+        c.parseLink = { seen = $0; return OK }
+        c.offerLink("  \n mqvpn://x \t\n")
+        check(seen == "mqvpn://x", "5: trimmed")
+    }
+    // 6: dismiss changes nothing
+    do {
+        let (c, st) = make()
+        c.offerLink("l"); c.dismissLink()
+        check(c.linkPrompt == nil && c.draft == base() && st.persisted.isEmpty && c.inputEpoch == 0, "6: dismiss")
+        await c.confirmLink()
+        check(c.draft == base() && st.persisted.isEmpty, "6: nothing pending after dismiss")
+    }
+    // 7: second offer while confirm shows is ignored
+    do {
+        let (c, _) = make()
+        c.offerLink("a")
+        c.parseLink = { _ in .ok(ConnectLink(host: "198.51.100.1", port: 1, authKey: "other", pin: "")) }
+        c.offerLink("b")
+        check(c.linkPrompt == confirmUnbusy, "7: prompt unchanged")
+        await c.confirmLink()
+        check(c.draft.authKey == "newkey" && c.draft.serverPin == PIN, "7: first link applied")
+    }
+    // 8: offer while a rejection shows is ignored
+    do {
+        let (c, _) = make(.invalid)
+        c.offerLink("a"); c.parseLink = { _ in OK }; c.offerLink("b")
+        check(c.linkPrompt == .rejected("This is not a valid mqvpn link"), "8: rejection kept")
+    }
+    // 9: locked -> Disconnect first; pre-connect flush still saves
+    do {
+        let (c, st) = make()
+        c.offerLink("l")
+        c.editable = { false }
+        await c.confirmLink()
+        check(c.linkPrompt == .confirm(server: "203.0.113.5:8443", pinned: true, busy: false, error: "Disconnect first"), "9: disconnect first")
+        check(c.draft == base() && st.persisted.isEmpty && c.inputEpoch == 0, "9: untouched")
+        let (c2, st2) = make()
+        c2.update { $0.insecure = true }
+        c2.editable = { false }
+        check(await c2.flush() && st2.persisted.last?.insecure == true, "9: flush saves while locked")
+    }
+    // 10: another invalid field
+    do {
+        var d = base(); d.reorder.enabled = true
+        let st = FakeDraftStore(); let c = SettingsCore(store: st); c.load(initial: d, persisted: true)
+        c.parseLink = { _ in OK }
+        c.offerLink("l"); await c.confirmLink()
+        check(c.linkPrompt == .confirm(server: "203.0.113.5:8443", pinned: true, busy: false,
+                                       error: "Fix this in Settings first: " + AppDraft.errReorderPorts), "10: names the field")
+        check(c.draft == d && st.persisted.isEmpty && c.inputEpoch == 0, "10: untouched")
+    }
+    // 11: first-run setup, autosave off
+    do {
+        let (c, st) = make(OK, persisted: false)
+        c.autosave = false
+        c.offerLink("l"); await c.confirmLink()
+        check(c.draft.serverPin == PIN && st.persisted.isEmpty && c.linkPrompt == nil && c.inputEpoch == 1, "11: applied, not saved")
+        check(await c.commitFirst() && st.persisted.last?.serverPin == PIN, "11: commitFirst saves the pin")
+    }
+    // 12: failing store
+    do {
+        let (c, st) = make()
+        var seen: [String] = []
+        c.onChange = {
+            if let e = c.saveError { seen.append(e) }
+            if case .confirm(_, _, _, let e)? = c.linkPrompt, let e { seen.append(e) }
+        }
+        c.offerLink("l")
+        st.failNext = true
+        await c.confirmLink()
+        let msg = "Couldn't save the server. Try again."
+        check(c.draft == base() && c.saveError == nil && c.inputEpoch == 2, "12: rolled back, epoch twice")
+        check(c.linkPrompt == .confirm(server: "203.0.113.5:8443", pinned: true, busy: false, error: msg), "12: retry prompt")
+        check(seen.allSatisfy { $0 == msg || $0 == "Disconnect first" } && !seen.contains { $0.contains("Save failed") || $0.contains("Boom") }, "12: no store error published")
+        check(c.lastPersisted == base() && st.persisted.isEmpty && c.fieldErrors.isEmpty, "12: lastPersisted untouched, no save queued")
+        await c.confirmLink()
+        check(c.draft == base().withLink(link) && c.linkPrompt == nil && c.inputEpoch == 3, "12: retry applies")
+        check(st.persisted == [c.draft], "12: link saved exactly once")
+        let (c2, st2) = make()
+        c2.offerLink("l"); st2.failNext = true; await c2.confirmLink(); c2.dismissLink()
+        check(c2.draft == base() && c2.linkPrompt == nil, "12: dismiss after failure keeps pre-apply draft")
+    }
+    // 12b: an earlier unsaved edit keeps its save error across a failed link save
+    do {
+        let (c, st) = make()
+        c.update { $0.insecure = true }
+        st.failNext = true
+        _ = await c.flush()
+        let prior = c.saveError
+        check(prior != nil && c.draft != c.lastPersisted, "12b: earlier save error set")
+        let pre = c.draft
+        c.offerLink("l"); st.failNext = true
+        await c.confirmLink()
+        check(c.draft == pre && c.saveError == prior, "12b: pre-import draft and saveError restored")
+        let (c2, st2) = make()
+        c2.offerLink("l"); st2.failNext = true; await c2.confirmLink()
+        check(c2.saveError == nil, "12b: clean draft -> no save error")
+    }
+    // 12c: an edit whose save was still running when a link save failed does not lose its save error
+    do {
+        let (c, st) = make()
+        var gate: CheckedContinuation<Void, Never>?
+        st.onPersist = { _ in await withCheckedContinuation { gate = $0 } }
+        c.update { $0.authKey = "typed" }
+        while gate == nil { await Task.yield() }
+        c.offerLink("l")
+        let confirm = Task { await c.confirmLink() }
+        await Task.yield()
+        st.onPersist = nil; st.failAll = true   // the typed edit's save and the link's both fail
+        gate?.resume()
+        await confirm.value
+        for _ in 0..<1000 where c.saveError == nil { await Task.yield() }
+        check(c.draft.authKey == "typed" && c.lastPersisted?.authKey == "oldkey" && c.saveError != nil,
+              "12c: the earlier edit shows its save error after a failed link save")
+        st.failAll = false
+        check(await c.flush() && c.lastPersisted?.authKey == "typed", "12c: and is saved once the store works")
+    }
+    // 12d: a key that differs from the stored one only by Unicode normalization is still saved
+    do {
+        let nfc = ConnectLink(host: link.host, port: link.port, authKey: "caf\u{E9}", pin: link.pin)
+        let nfd = ConnectLink(host: link.host, port: link.port, authKey: "cafe\u{301}", pin: link.pin)
+        let (c, st) = make(.ok(nfc))
+        c.offerLink("l"); await c.confirmLink()
+        let n = st.persisted.count
+        c.parseLink = { _ in .ok(nfd) }
+        c.offerLink("l"); await c.confirmLink()
+        check(st.persisted.count == n + 1 && c.linkPrompt == nil
+              && st.persisted.last.map { Array($0.authKey.utf8) } == Array("cafe\u{301}".utf8),
+              "12d: normalization-only key change is persisted")
+    }
+    // 12e: a reload during the link save is not reported as an applied link
+    do {
+        let (c, st) = make()
+        st.onPersist = { _ in c.load(initial: base(), persisted: true) }
+        c.offerLink("l"); await c.confirmLink()
+        check(c.linkPrompt == .confirm(server: ServerAddressField.format(host: link.host, port: link.port), pinned: !link.pin.isEmpty,
+                                       busy: false, error: "Couldn't save the server. Try again."),
+              "12e: reload mid-save leaves the prompt with an error")
+    }
+    // 10b: unlisted-field safety net is covered by errors.isEmpty; see confirmLink
+    // 13: offer before load
+    do {
+        let st = FakeDraftStore(); let c = SettingsCore(store: st)
+        c.parseLink = { _ in OK }
+        c.offerLink("l")
+        check(c.linkPrompt == confirmUnbusy, "13: offer kept before load")
+        await c.confirmLink()
+        check(c.linkPrompt == confirmUnbusy && st.persisted.isEmpty && c.inputEpoch == 0 && c.draft == AppDraft(), "13: confirm no-op before load")
+        c.load(initial: base(), persisted: true)
+        await c.confirmLink()
+        check(c.draft == base().withLink(link) && c.linkPrompt == nil, "13: applies after load")
+    }
+    // 14: pin survives ordinary updates
+    do {
+        let (c, _) = make()
+        c.offerLink("l"); await c.confirmLink()
+        c.update { $0.addressText = "other.net:9" }
+        c.update { $0.authKey = "k9" }
+        let paths0 = c.draft.paths
+        c.update { $0.paths = PathPolicy(wifi: true, cellular: false) }
+        check(c.draft.paths != paths0 && c.draft.serverPin == PIN, "14: pin survives")
+        let beforeClear = c.draft
+        c.update { $0.serverPin = "" }
+        var expect = beforeClear; expect.serverPin = ""
+        check(c.draft == expect && c.draft.serverPin == "", "14: only the pin cleared")
+    }
+    // 15: update(inputAt:)
+    do {
+        let (c, st) = make()
+        c.update(inputAt: 0) { $0.addressText = "a.net:1" }
+        check(c.draft.addressText == "a.net:1", "15: current epoch edits")
+        c.offerLink("l"); await c.confirmLink()
+        let applied = c.draft; let n = st.persisted.count
+        c.update(inputAt: 0) { $0.addressText = "stale.net:1" }
+        check(c.draft == applied && st.persisted.count == n, "15: stale after apply ignored")
+        c.update(inputAt: 1) { $0.addressText = "fresh.net:1" }
+        check(c.draft.addressText == "fresh.net:1", "15: fresh epoch after apply applied")
+        let (r, rs) = make()
+        r.offerLink("l"); rs.failNext = true; await r.confirmLink()
+        check(r.inputEpoch == 2, "15: epoch 2 after rollback")
+        r.update(inputAt: 1) { $0.addressText = "stale.net:1" }
+        check(r.draft == base() && rs.persisted.isEmpty, "15: between-epoch ignored")
+        r.update(inputAt: 2) { $0.addressText = "fresh.net:1" }
+        check(r.draft.addressText == "fresh.net:1", "15: fresh epoch applied")
+        r.editable = { false }
+        r.update(inputAt: 2) { $0.addressText = "locked.net:1" }
+        check(r.draft.addressText == "fresh.net:1", "15: editable still honoured")
+    }
+    // 16: withLink replaces only the server part
+    do {
+        var d = base()
+        d.insecure = true; d.tlsServerName = "sni.example"
+        d.reorder.enabled = true; d.reorder.portsText = "443"
+        d.paths = PathPolicy(wifi: true, cellular: false)
+        let n = d.withLink(link)
+        var expect = d
+        expect.addressText = "203.0.113.5:8443"; expect.authKey = "newkey"; expect.serverPin = PIN
+        expect.insecure = false; expect.tlsServerName = ""
+        check(n == expect, "16: only server fields differ")
     }
     return failures
 }

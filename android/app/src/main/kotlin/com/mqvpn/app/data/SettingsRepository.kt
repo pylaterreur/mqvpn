@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
@@ -19,10 +20,8 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * DataStore-Preferences-backed persistence for [DemoSettings]. Each field
- * maps to its own preference key; a missing key falls back to that field's
- * [DemoSettings] default, so partial or never-written stores still produce a
- * fully-populated model.
+ * DataStore persistence for [DemoSettings], one preference key per field. A
+ * missing key reads as that field's default.
  */
 @Singleton
 class SettingsRepository @Inject constructor(
@@ -50,6 +49,10 @@ class SettingsRepository @Inject constructor(
         val PATH_ETHERNET = booleanPreferencesKey("path_ethernet")
         val AUTO_RECONNECT = booleanPreferencesKey("auto_reconnect")
         val SCHEDULER = stringPreferencesKey("scheduler")
+        val BACKUP_PATHS = stringSetPreferencesKey("backup_paths")
+        val SERVER_PIN = stringPreferencesKey("server_pin")
+        val PMTUD = booleanPreferencesKey("pmtud")
+        val DNS_SERVERS = stringPreferencesKey("dns_servers")
         val SCHEMA = intPreferencesKey("settings_schema_version")
     }
 
@@ -57,11 +60,9 @@ class SettingsRepository @Inject constructor(
         private const val SCHEMA_VERSION = 1
 
         /**
-         * v0 -> v1: builds up to 0.16.0 shipped with the Insecure toggle ON
-         * by default, so every saved store carries insecure=true even when
-         * the user never touched the toggle. Drop the key once so those
-         * stores fall back to the secure default; the version stamp makes a
-         * later explicit opt-in stick.
+         * v0 -> v1: builds up to 0.16.0 defaulted Insecure to ON, so old
+         * stores carry insecure=true. Drop the key once to fall back to the
+         * secure default; the version stamp keeps a later opt-in.
          */
         val MIGRATIONS: List<DataMigration<Preferences>> = listOf(
             object : DataMigration<Preferences> {
@@ -104,6 +105,10 @@ class SettingsRepository @Inject constructor(
                 pathEthernet = prefs[Keys.PATH_ETHERNET] ?: defaults.pathEthernet,
                 autoReconnect = prefs[Keys.AUTO_RECONNECT] ?: defaults.autoReconnect,
                 scheduler = prefs[Keys.SCHEDULER] ?: defaults.scheduler,
+                backupPaths = prefs[Keys.BACKUP_PATHS] ?: defaults.backupPaths,
+                serverPin = prefs[Keys.SERVER_PIN] ?: defaults.serverPin,
+                pmtud = prefs[Keys.PMTUD] ?: defaults.pmtud,
+                dnsServers = prefs[Keys.DNS_SERVERS] ?: defaults.dnsServers,
             )
         }
 
@@ -112,6 +117,7 @@ class SettingsRepository @Inject constructor(
             prefs[Keys.SERVER_ADDRESS] = newSettings.serverAddress
             prefs[Keys.SERVER_PORT] = newSettings.serverPort
             prefs[Keys.TLS_SERVER_NAME] = newSettings.tlsServerName
+            prefs[Keys.SERVER_PIN] = newSettings.serverPin
             prefs[Keys.AUTH_KEY] = newSettings.authKey
             prefs[Keys.INSECURE] = newSettings.insecure
             prefs[Keys.KILL_SWITCH] = newSettings.killSwitch
@@ -128,6 +134,9 @@ class SettingsRepository @Inject constructor(
             prefs[Keys.PATH_ETHERNET] = newSettings.pathEthernet
             prefs[Keys.AUTO_RECONNECT] = newSettings.autoReconnect
             prefs[Keys.SCHEDULER] = newSettings.scheduler
+            prefs[Keys.BACKUP_PATHS] = newSettings.backupPaths
+            prefs[Keys.PMTUD] = newSettings.pmtud
+            prefs[Keys.DNS_SERVERS] = newSettings.dnsServers
         }
     }
 }
