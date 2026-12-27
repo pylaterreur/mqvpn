@@ -50,7 +50,10 @@ IP_B_CLIENT="10.216.0.2/24"
 IP_B_SERVER="10.216.0.1/24"
 SERVER_ADDR="10.116.0.1"
 TUNNEL_IP="10.0.0.1"
-IPERF_PORT=5216
+# One iperf3 server per traffic check: iperf3 -s closes its listener when a
+# test ends and opens a new one, so a client that connects right after the
+# previous test can be reset ("unable to receive control message").
+IPERF_PORTS=(5216 5217 5218 5219)
 CTRL_PORT=9216
 
 # B sends no data, probe or keep-alive while A works (mqvpn/xquic#133);
@@ -80,7 +83,9 @@ cleanup() {
     echo ""
     echo "Cleaning up..."
     cleanup_processes
-    pkill -f "iperf3 -s -B ${TUNNEL_IP} -p ${IPERF_PORT}" 2>/dev/null || true
+    for p in "${IPERF_PORTS[@]}"; do
+        pkill -f "iperf3 -s -B ${TUNNEL_IP} -p ${p}" 2>/dev/null || true
+    done
     ip netns del "$NS_SERVER" 2>/dev/null || true
     ip netns del "$NS_CLIENT" 2>/dev/null || true
     ip link del "$VETH_A0" 2>/dev/null || true
@@ -111,8 +116,9 @@ srv_pkts() {
 }
 
 # iperf3 through the tunnel for $2 seconds ($1 = "" upload, "-R" download)
+# against the server on port $3
 run_iperf() {
-    ip netns exec "$NS_CLIENT" iperf3 -c "$TUNNEL_IP" -p "$IPERF_PORT" -t "$2" ${1:+"$1"} \
+    ip netns exec "$NS_CLIENT" iperf3 -c "$TUNNEL_IP" -p "$3" -t "$2" ${1:+"$1"} \
         > "${WORK_DIR}/iperf.log" 2>&1
 }
 
@@ -131,7 +137,7 @@ dump_failover_state() {
     echo "  server log (tail):"; grep -v '\[xquic\]' "${WORK_DIR}/server.log" | tail -30
 }
 
-# B idle and A busy while iperf3 runs: $1 label, $2 iperf3 flag
+# B idle and A busy while iperf3 runs: $1 label, $2 iperf3 flag, $3 server port
 check_primary_only() {
     local a0 b0 a1 b1 p0 p1 sampler
     a0=$(srv_bytes "$VETH_A1"); b0=$(srv_bytes "$VETH_B1"); p0=$(srv_pkts "$VETH_B1")
@@ -140,7 +146,7 @@ check_primary_only() {
         sleep 0.5
     done > "${WORK_DIR}/b_samples.log" &
     sampler=$!
-    if ! run_iperf "$2" 4; then
+    if ! run_iperf "$2" 4 "$3"; then
         kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null || true
         fail "$1: iperf3 failed"; tail -5 "${WORK_DIR}/iperf.log"; return
     fi
@@ -241,7 +247,9 @@ for _ in $(seq 1 10); do
     sleep 1
 done
 
-ip netns exec "$NS_SERVER" iperf3 -s -B "$TUNNEL_IP" -p "$IPERF_PORT" -D
+for p in "${IPERF_PORTS[@]}"; do
+    ip netns exec "$NS_SERVER" iperf3 -s -B "$TUNNEL_IP" -p "$p" -D
+done
 sleep 1
 
 echo "=== Test 1: scheduler and path roles ==="
@@ -258,8 +266,8 @@ else
 fi
 
 echo "=== Test 2: A healthy, B idle ==="
-check_primary_only "upload" ""
-check_primary_only "download" "-R"
+check_primary_only "upload" "" "${IPERF_PORTS[0]}"
+check_primary_only "download" "-R" "${IPERF_PORTS[1]}"
 
 echo "=== Test 3: A loses every packet, the tunnel moves to B ==="
 for d in "$VETH_A0:$NS_CLIENT" "$VETH_A1:$NS_SERVER"; do
@@ -285,7 +293,7 @@ fi
 
 echo "=== Test 4: A delivers again, traffic goes back to it ==="
 sleep 8
-check_primary_only "download after the outage" "-R"
+check_primary_only "download after the outage" "-R" "${IPERF_PORTS[2]}"
 
 echo "=== Test 5: A's link goes down and up, A is the primary again ==="
 ip netns exec "$NS_CLIENT" ip link set "$VETH_A0" down
@@ -306,7 +314,7 @@ else
     grep -E "re-added|activated|-> " "${WORK_DIR}/client.log" | tail -8
 fi
 sleep 3
-check_primary_only "download after A's link came back" "-R"
+check_primary_only "download after A's link came back" "-R" "${IPERF_PORTS[3]}"
 
 if ! kill -0 "$CLIENT_PID" 2>/dev/null; then fail "client died"; fi
 if ! kill -0 "$SERVER_PID" 2>/dev/null; then fail "server died"; fi
