@@ -7,6 +7,12 @@ on:
     branches: [main, dev]
   workflow_dispatch:
 
+# A new push to a pull request cancels the run of the commit it replaces.
+# Other runs get a group of their own, so every push to main or dev finishes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   format-check:
     runs-on: ubuntu-24.04
