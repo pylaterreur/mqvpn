@@ -1,6 +1,6 @@
 [submodule "third_party/xquic"]
 	path = third_party/xquic
-	url = https://github.com/Ysurac/xquic
+	url = https://github.com/pylaterreur/xquic
 	branch = mqvpn-omr-main
 [submodule "third_party/lwip"]
 	path = third_party/lwip
