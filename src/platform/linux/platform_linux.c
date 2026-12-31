@@ -1411,6 +1411,12 @@ linux_platform_run_server(const mqvpn_server_cfg_t *cfg)
         LOG_ERR("server start failed");
         goto cleanup;
     }
+    if (!sp.tun_up) {
+        /* A server without its TUN accepts clients it can never forward
+         * for: exit and let the supervisor (or the operator) see why. */
+        LOG_ERR("server start failed: TUN setup failed");
+        goto cleanup;
+    }
 
     /* Register socket read event */
     sp.ev_socket =
