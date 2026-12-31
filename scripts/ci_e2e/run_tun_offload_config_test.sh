@@ -30,7 +30,8 @@
 #      off once mqvpn has stopped.
 #   F. as B on persistent TUNs whose offloads a killed mqvpn left on.
 #   G. a server that may not configure its persistent TUN (no CAP_NET_ADMIN)
-#      gives it back with the offloads off. No tunnel, so no TCP.
+#      exits 1 and gives the TUN back with the offloads off. No tunnel, so
+#      no TCP.
 # Arms A-F then push TCP both ways through the tunnel with iperf3, since
 # TSO reads, GRO writes and their checksum handling only show up on TCP.
 # tcpdump on the receiving TUN counts packets longer than the TUN MTU: only
@@ -369,17 +370,36 @@ test_arm_persistent_setup_failure() {
     bench_cleanup
     bench_setup_netns
     add_persistent_tuns || return 1
-    MQVPN="$unprivileged" bench_start_vpn_server "" "$log" || return 1
+    # The server exits when its setup fails, so the helper's check that it
+    # still runs 2 s later may fail: the exit is checked below.
+    MQVPN="$unprivileged" bench_start_vpn_server "" "$log" || true
+    local waited=0 rc=0
+    while kill -0 "$_BENCH_SERVER_PID" 2>/dev/null && ((waited < 20)); do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if kill -0 "$_BENCH_SERVER_PID" 2>/dev/null; then
+        echo "  FAIL: the server still runs without its TUN; tail of $log:"
+        tail -20 "$log"
+        return 1
+    fi
+    wait "$_BENCH_SERVER_PID" 2>/dev/null || rc=$?
+    _BENCH_SERVER_PID=""
 
     if ! grep -q "offloads: csum tso4" "$log" || ! grep -q "ioctl SIOCSIFADDR: " "$log"; then
         echo "  FAIL: the setup did not fail after the offloads were on; tail of $log:"
         tail -20 "$log"
         return 1
     fi
+    if ((rc != 1)) || ! grep -q "server start failed: TUN setup failed" "$log" ||
+        grep -qE "$_SANITIZER_RE" "$log"; then
+        echo "  FAIL: the server exited $rc, want 1 with 'server start failed: TUN" \
+            "setup failed' and no sanitizer report; tail of $log:"
+        tail -20 "$log"
+        return 1
+    fi
+    echo "  OK: the server exited 1"
     check_tun_offloads off || return 1
-    stop_and_check_sanitizer "$_BENCH_SERVER_PID" "setup failure server" "$log" \
-        || SANITIZER_FAIL=1
-    _BENCH_SERVER_PID=""
 }
 
 echo ""

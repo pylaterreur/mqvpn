@@ -1,7 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 mp0rta and mqvpn contributors
-# run_setup_abort_exit_test.sh — a client whose tunnel setup aborts must exit
+# run_setup_abort_exit_test.sh — a client or server whose tunnel setup aborts
+# must exit
 #
 # cb_tunnel_config_ready()'s fail: path runs when the platform cannot build
 # the tunnel the server handed it (TUN, addressing, routes, kill switch). It
@@ -15,10 +16,16 @@
 # kernel, with no timing involved. Test 1 is the control: an ordinary client
 # on the same rig comes up and stays up.
 #
+# Test 3 is the server's: when svr_cb_tunnel_config_ready() cannot set its
+# TUN up, the server exits 1 instead of announcing "server ready" and taking
+# clients it cannot forward for. Same trigger, in the server namespace; the
+# server of Test 1 is its control.
+#
 # Also runs in the sanitizer job, where a leak on the exit path would show.
-# The aborting client's exit status is the assertion, so it is kept away
-# from stop_and_check_sanitizer (which reads any non-zero status as a
-# sanitizer failure); Test 2 checks the status and the reports itself.
+# The aborting client's and server's exit status is the assertion, so they
+# are kept away from stop_and_check_sanitizer (which reads any non-zero
+# status as a sanitizer failure); Tests 2 and 3 check the status and the
+# reports themselves.
 #
 # Topology (same as run_test.sh):
 #   vpn-client                vpn-server
@@ -46,23 +53,28 @@ WORK_DIR="$(mktemp -d)"
 # A device that already exists in the client namespace, for the client to
 # collide with. A veth needs no module the rig is not already using.
 BUSY_DEV="mqvpn-busy0"
+SRV_BUSY_DEV="mqvpn-busy1"
 EXIT_WAIT=20 # seconds the aborting client gets to exit on its own
 
 SERVER_PID=""
 CLIENT_PID=""
 ABORT_PID=""
+SRV_ABORT_PID=""
 SANITIZER_FAIL=0
 
 cleanup() {
     echo ""
     echo "Cleaning up..."
-    # ABORT_PID is deliberately not passed to stop_and_check_sanitizer: it is
-    # expected to have exited non-zero, which that helper reads as a sanitizer
-    # failure. Test 2 asserts its status and scans its log instead.
-    if [ -n "$ABORT_PID" ] && kill -0 "$ABORT_PID" 2>/dev/null; then
-        kill -KILL "$ABORT_PID" 2>/dev/null || true
-        wait "$ABORT_PID" 2>/dev/null || true
-    fi
+    # ABORT_PID and SRV_ABORT_PID are deliberately not passed to
+    # stop_and_check_sanitizer: they are expected to have exited non-zero,
+    # which that helper reads as a sanitizer failure. Tests 2 and 3 assert
+    # their status and scan their logs instead.
+    for pid in "$ABORT_PID" "$SRV_ABORT_PID"; do
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            kill -KILL "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        fi
+    done
     stop_and_check_sanitizer "$CLIENT_PID" "client" "${WORK_DIR}/client.log" || SANITIZER_FAIL=1
     stop_and_check_sanitizer "$SERVER_PID" "server" "${WORK_DIR}/server.log" || SANITIZER_FAIL=1
     sleep 1
@@ -231,3 +243,75 @@ _check_residence_warnings "abort client" "${WORK_DIR}/abort.log" || exit 1
 
 echo "OK: exited ${ABORT_RC} after ${waited}s, on the fail: path, after TUNNEL_READY"
 echo "=== Test 2: PASS ==="
+
+echo ""
+echo "=== Test 3: TUN setup fails -> the server exits non-zero ==="
+ip netns exec vpn-server ip link add "$SRV_BUSY_DEV" type veth peer name "${SRV_BUSY_DEV}p"
+echo "Created $SRV_BUSY_DEV in vpn-server; the server will ask for that TUN name"
+
+ip netns exec vpn-server "$MQVPN" \
+    --mode server \
+    --listen 192.168.100.2:4434 \
+    --subnet 10.0.1.0/24 \
+    --cert "${WORK_DIR}/server.crt" \
+    --key "${WORK_DIR}/server.key" \
+    --auth-key "$PSK" \
+    --tun-name "$SRV_BUSY_DEV" \
+    --log-level debug > "${WORK_DIR}/srv_abort.log" 2>&1 &
+SRV_ABORT_PID=$!
+
+gone=0
+waited=0
+while [ "$waited" -lt "$EXIT_WAIT" ]; do
+    sleep 1
+    waited=$((waited + 1))
+    if ! kill -0 "$SRV_ABORT_PID" 2>/dev/null; then
+        gone=1
+        break
+    fi
+done
+
+if [ "$gone" -ne 1 ]; then
+    echo "=== Test 3: FAIL — server still running ${EXIT_WAIT}s after its TUN setup failed ==="
+    grep -E 'TUN create failed|server ready' "${WORK_DIR}/srv_abort.log" | tail -10
+    exit 1
+fi
+
+SRV_ABORT_RC=0
+wait "$SRV_ABORT_PID" 2>/dev/null || SRV_ABORT_RC=$?
+SRV_ABORT_PID=""
+
+if ! grep -q "TUN create failed" "${WORK_DIR}/srv_abort.log"; then
+    echo "=== Test 3: FAIL — server exited, but not on the TUN create path ==="
+    tail -20 "${WORK_DIR}/srv_abort.log"
+    exit 1
+fi
+if grep -q "server ready" "${WORK_DIR}/srv_abort.log"; then
+    echo "=== Test 3: FAIL — the server announced itself ready without a TUN ==="
+    tail -20 "${WORK_DIR}/srv_abort.log"
+    exit 1
+fi
+if [ "$SRV_ABORT_RC" -ne 1 ]; then
+    echo "=== Test 3: FAIL — server exited ${SRV_ABORT_RC}, expected 1 ==="
+    tail -20 "${WORK_DIR}/srv_abort.log"
+    exit 1
+fi
+if ! grep -q "server start failed: TUN setup failed" "${WORK_DIR}/srv_abort.log"; then
+    echo "=== Test 3: FAIL — exited 1 without the TUN setup line ==="
+    tail -20 "${WORK_DIR}/srv_abort.log"
+    exit 1
+fi
+if grep -qE "$SAN_RE" "${WORK_DIR}/srv_abort.log"; then
+    echo "=== Test 3: FAIL — sanitizer diagnostic on the server's exit path ==="
+    grep -nE "$SAN_RE" "${WORK_DIR}/srv_abort.log" | head -5
+    tail -40 "${WORK_DIR}/srv_abort.log"
+    exit 1
+fi
+if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    echo "=== Test 3: FAIL — the server of Test 1 is gone ==="
+    tail -20 "${WORK_DIR}/server.log"
+    exit 1
+fi
+
+echo "OK: exited ${SRV_ABORT_RC} after ${waited}s, before announcing itself ready"
+echo "=== Test 3: PASS ==="
