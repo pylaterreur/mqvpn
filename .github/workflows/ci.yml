@@ -556,6 +556,12 @@ jobs:
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: sudo -E scripts/ci_e2e/run_ipv6_dataplane_test.sh
 
+      - name: E2E IPv6 reconnect test (netns)
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: sudo -E scripts/ci_e2e/run_ipv6_reconnect_test.sh
+
       - name: E2E IPv6 multipath test (netns)
         env:
           ASAN_OPTIONS: detect_leaks=1
@@ -831,6 +837,9 @@ jobs:
 
       - name: IPv6 data plane test (netns)
         run: sudo scripts/ci_e2e/run_ipv6_dataplane_test.sh
+
+      - name: IPv6 reconnect test (netns)
+        run: sudo scripts/ci_e2e/run_ipv6_reconnect_test.sh
 
       - name: IPv6 multipath test (netns)
         run: sudo scripts/ci_e2e/run_ipv6_multipath_test.sh
