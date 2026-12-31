@@ -280,9 +280,10 @@ cb_tunnel_config_ready(const mqvpn_tunnel_info_t *info, void *user_ctx)
     if (mqvpn_tun_win_set_addr(&p->tun, local_ip, peer_ip, 32) < 0) goto fail;
     if (mqvpn_tun_win_set_mtu(&p->tun, info->mtu) < 0) goto fail;
 
-    /* Set IPv6 address if available */
+    /* Set IPv6 address if available. has_v6 follows each tunnel: a
+     * reconnect may come back without IPv6. */
+    p->has_v6 = info->has_v6 ? 1 : 0;
     if (info->has_v6) {
-        p->has_v6 = 1;
         char v6str[INET6_ADDRSTRLEN];
         inet_ntop(AF_INET6, info->assigned_ip6, v6str, sizeof(v6str));
         if (mqvpn_tun_win_set_addr6(&p->tun, v6str, info->assigned_prefix6) < 0)
